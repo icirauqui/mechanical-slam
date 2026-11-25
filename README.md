@@ -77,3 +77,24 @@ The active research front end uses paired unloaded and loaded RGB-D, rigid fixtu
 Install the optional `active` dependencies with the existing environment. The workspace guide in `docs/paper_5/reproduction/CAMPAIGN3.md` contains the acquisition, scoring, and viewer commands and the scope of the validated rig. The closed-loop driver needs the workspace's prepared operators and synthetic instrument. The application still accepts the first and second campaign replay formats.
 
 The continuous coupled replay also accepts `--events ordered` for deterministic offline inference or `--events queued` for an interactive fit that retains every admitted event. With either mode, `posterior_frame` records the input prefix underlying the committed state. The `coupled_covariance` and `fixed_covariance` arms propagate predictive shape covariance into local pose recovery.
+
+## Mechanical information in RGB-D observations
+
+The active module can rank candidate view and load measurements by the
+variance reduction of the material-induced hidden response. The exhaustive
+fixed one-transition planner provides a deterministic baseline for a six-view
+rig with a 60 degree angular budget. A frozen observation projector in
+mslam.information preserves the relative likelihood of the calibrated
+mechanical model even when a visual denoiser changes its proposed surface
+displacements. The protected output is conditional on the input
+correspondences, the declared observation covariance and the prepared elastic
+family. Preserve the original observation for compatibility monitoring.
+
+The optional mslam.spatial adapter uses the Paper 4 SpatialInference API at
+revision 9d0f3cc73dff000fdc0efbf485818316ca45c9a3. Its input is the same metric
+paired displacement and barycentric readout used by the existing backend.
+Install or expose the pinned sequential_mechanics API separately. The
+classical default stays selectable. When present in the replay schema, the
+native viewer displays an incremental surface and a measured sensitivity
+layer. That layer is local, normalized per event and distinct from the
+regional modulus and uncertainty layers.

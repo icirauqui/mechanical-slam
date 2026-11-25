@@ -233,8 +233,18 @@ protected:
         p.setPen(QColor("#a4b9ca"));
         p.drawText(QPointF(width()*.50,44),QString("%1 usable tracks").arg(decision_["support"].toInt()));
         p.drawText(QPointF(width()*.50,64),QString("%1° travelled").arg(decision_["travel"].toInt()));
-        p.drawText(QPointF(width()*.50,82),QString("Risk %1 → %2")
-            .arg(decision_["before"].toDouble(),0,'f',3).arg(decision_["after"].toDouble(),0,'f',3));
+        const bool spread=decision_.contains("prior_width") && decision_.contains("posterior_width");
+        const auto label=spread ? QString("Log SD %1→%2")
+            .arg(decision_["prior_width"].toDouble(),0,'f',2)
+            .arg(decision_["posterior_width"].toDouble(),0,'f',2)
+            : QString("Risk %1 → %2").arg(decision_["before"].toDouble(),0,'f',3)
+                                       .arg(decision_["after"].toDouble(),0,'f',3);
+        if (spread) {
+            p.drawText(QRectF(width()*.42,70,width()*.57,18),Qt::AlignLeft|Qt::AlignVCenter,
+                       QFontMetrics(p.font()).elidedText(label,Qt::ElideRight,int(width()*.57)));
+        } else {
+            p.drawText(QPointF(width()*.50,82),label);
+        }
     }
 
 private:
@@ -294,7 +304,7 @@ public:
         mode_ = new QComboBox;
         mode_->addItems({"Estimated displacement", "Conditional uncertainty", "Future-load forecast",
                          "Rest topology", "Static landmarks", "Observed chord strain",
-                         "Regional modulus", "Regional log-modulus uncertainty"});
+                         "Regional modulus", "Regional log-modulus uncertainty", "Measured sensitivity support"});
         legend_ = new QLabel;
         legend_->setObjectName("muted");
         auto* layers = new QHBoxLayout;
@@ -517,8 +527,9 @@ public:
                 mode_->blockSignals(true);
                 const int query=session_["forecast"].toObject()["frame"].toInt(999999);
                 const bool active=session_["active"].toBool();
-                mode_->setCurrentIndex(i>=query ? 2 : active && i>=8 ? 7 :
-                                       active && i>=5 ? 6 : i>100 ? 7 : i>66 ? 6 : 0);
+                const bool supported=session_["information"].toBool();
+                mode_->setCurrentIndex(i>=query ? 2 : supported && i<8 ? 8 :
+                                       active && i>=8 ? 7 : active && i>=5 ? 6 : i>100 ? 7 : i>66 ? 6 : 0);
                 mode_->blockSignals(false);
             }
             showFrame(i);
@@ -539,9 +550,11 @@ private:
         auto* camera = renderer_->GetActiveCamera();
         const Vec focus = vector(rest[72]);
         const bool active=session_["active"].toBool();
+        const bool information=session_["information"].toBool();
         camera->SetFocalPoint(focus[0], focus[1], focus[2] - (active ? 0. : .22));
-        camera->SetPosition(focus[0] - (active ? 1.32 : .50), focus[1] - (active ? .62 : .54),
-                            focus[2] - (active ? 1.72 : 1.20));
+        camera->SetPosition(focus[0] - (information ? .61 : active ? 1.32 : .50),
+                            focus[1] - (information ? .48 : active ? .62 : .54),
+                            focus[2] - (information ? .93 : active ? 1.72 : 1.20));
         camera->SetViewUp(0, -1, 0);
         camera->SetViewAngle(34);
     }
@@ -623,7 +636,8 @@ private:
 
     void setSurface(const QJsonObject& state, int i) {
         const int selection = mode_->currentIndex();
-        const auto rest = session_["rest_m"].toArray();
+        const auto registered = state["canonical_m"].toArray();
+        const auto rest = registered.size()==VertexCount ? registered : session_["rest_m"].toArray();
         const auto shape = session_["faces"].toArray();
         const auto forecast = session_["forecast"].toObject();
         const bool available = selection != 2 || i >= forecast["frame"].toInt(999999);
@@ -637,8 +651,12 @@ private:
         if (selection == 2) {
             displacement = available ? forecast["displacement"].toArray() : QJsonArray{};
         }
+        const auto information = state["sensitivity_support"].toArray();
         const bool isUncertainty = selection == 1;
-        if (selection == 0 || selection == 2) {
+        if (selection == 8) {
+            legend_->setText(information.size()==VertexCount ?
+                "Relative sensitivity on measured support   0–1" : "No measured sensitivity for this frame");
+        } else if (selection == 0 || selection == 2) {
             legend_->setText(displacement.isEmpty() ? "Estimate unavailable" : "Magnitude   0–8 mm");
         } else if (selection == 1) {
             legend_->setText(uncertainty.isEmpty() ? "Dispersion unavailable" : "Model SD   0–1 mm");
@@ -656,15 +674,19 @@ private:
             surfaceActor_->SetVisibility(rest.size()==VertexCount && hasMaterial);
             markerActor_->VisibilityOff();
         }
+        if (selection==8) {
+            surfaceActor_->SetVisibility(rest.size()==VertexCount && information.size()==VertexCount);
+        }
         if (!surfaceActor_->GetVisibility()) return;
         vtkNew<vtkPoints> points;
         vtkNew<vtkUnsignedCharArray> colors;
         colors->SetNumberOfComponents(3);
         for (int j = 0; j < rest.size(); ++j) {
             const auto p = vector(rest[j]);
-            const auto d = j < displacement.size() && selection != 3 ? vector(displacement[j]) : Vec{};
+            const auto d = j < displacement.size() && selection != 3 && selection != 8 ? vector(displacement[j]) : Vec{};
             const auto magnitude = isUncertainty ? uncertainty[j].toDouble() : norm(d);
             auto color = colorScale(magnitude, isUncertainty ? .001 : .008, isUncertainty);
+            if (selection==8) color=colorScale(information[j].toDouble(),1.,false);
             if (selection==6 || selection==7) {
                 const auto regions=session_["surface_region"].toArray();
                 const int id=j<regions.size() ? regions[j].toInt(-1) : -1;
@@ -837,6 +859,10 @@ private:
              QString("%1 inliers / %2 matches<br>%3 map landmarks · %4 material tracks")
                 .arg(row["inliers"].toInt()).arg(row["matches"].toInt())
                 .arg(row["landmarks"].toInt()).arg(tracks.size());
+        const auto sensitivity=state["information"].toObject();
+        if (sensitivity.contains("rank")) {
+            event+=QString(" · local sensitivity rank %1/4").arg(sensitivity["rank"].toInt());
+        }
         details_->setText(QString("<b>%1</b><br>%2"
                                   "<br><br><b>%3</b><br>%4<br>%5 mechanical updates<br>"
                                   "<br>Modulus ratio<br>%6<br><br>Software service<br>%7 ms")

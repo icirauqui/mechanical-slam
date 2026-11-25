@@ -196,6 +196,51 @@ private:
     int index_ = -1;
 };
 
+class AcquisitionPlot : public QWidget {
+public:
+    AcquisitionPlot() { setMinimumHeight(92); }
+
+    void setDecision(const QJsonObject& decision) {
+        decision_ = decision;
+        setVisible(!decision.isEmpty());
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.fillRect(rect(), QColor("#101824"));
+        const auto utility=decision_["view_utility"].toArray();
+        const int selected=decision_["view"].toInt(-1);
+        const QPointF center(width()*.25,height()*.51);
+        double maximum=0.;
+        for (const auto& point:utility) maximum=std::max(maximum,point.toDouble());
+        p.setPen(QPen(QColor("#40536a"),1.));
+        p.drawEllipse(center,30.,30.);
+        for (int v=0; v<6; ++v) {
+            constexpr double sixthTurn=1.0471975511965976;
+            const double azimuth=v*sixthTurn;
+            const QPointF at=center+QPointF(30.*std::sin(azimuth),-30.*std::cos(azimuth));
+            const double level=maximum>0. ? std::max(0.,utility[v].toDouble())/maximum : 0.;
+            p.setPen(Qt::NoPen);
+            p.setBrush(v==selected ? QColor("#f4c86e") : colorScale(level,1.,false));
+            p.drawEllipse(at,v==selected ? 8. : 5.,v==selected ? 8. : 5.);
+        }
+        p.setPen(QColor("#e8f3fb"));
+        p.drawText(QPointF(width()*.50,24),QString("View %1  ·  Load %2")
+            .arg(selected+1).arg(decision_["action"].toInt()));
+        p.setPen(QColor("#a4b9ca"));
+        p.drawText(QPointF(width()*.50,44),QString("%1 usable tracks").arg(decision_["support"].toInt()));
+        p.drawText(QPointF(width()*.50,64),QString("%1° travelled").arg(decision_["travel"].toInt()));
+        p.drawText(QPointF(width()*.50,82),QString("Risk %1 → %2")
+            .arg(decision_["before"].toDouble(),0,'f',3).arg(decision_["after"].toDouble(),0,'f',3));
+    }
+
+private:
+    QJsonObject decision_;
+};
+
 class Viewer : public QMainWindow {
 public:
     Viewer() {
@@ -235,7 +280,8 @@ public:
         auto* worldPanel = new QWidget;
         auto* w = new QVBoxLayout(worldPanel);
         w->setContentsMargins(8, 0, 8, 0);
-        w->addWidget(new QLabel("Metric map  /  first-camera frame"));
+        mapLabel_=new QLabel("Metric map  /  first-camera frame");
+        w->addWidget(mapLabel_);
         view_ = new QVTKOpenGLNativeWidget;
         view_->setMinimumSize(400, 330);
         view_->setRenderWindow(renderWindow_);
@@ -274,6 +320,12 @@ public:
         plotCaption_->setObjectName("muted");
         plotCaption_->setWordWrap(true);
         s->addWidget(plotCaption_);
+        acquisitionLabel_=new QLabel("Acquisition decision");
+        acquisition_=new AcquisitionPlot;
+        s->addWidget(acquisitionLabel_);
+        s->addWidget(acquisition_);
+        acquisitionLabel_->hide();
+        acquisition_->hide();
         s->addStretch();
         split->addWidget(sidebar);
         split->setSizes({435, 655, 245});
@@ -403,6 +455,9 @@ public:
         paths_ = paths;
         rows_ = rows;
         session_ = session;
+        mapLabel_->setText(session_["active"].toBool() ?
+            "Metric map  /  surveyed fixture and acquired camera stops" :
+            "Metric map  /  first-camera frame");
         const auto instrument = jsonObject(textFile(QDir(sequence).filePath("instrument.json")));
         source_->setText(QString("%1   /   %2   /   %3 estimator")
                          .arg(instrument["source"].toString("Recorded RGB-D"),
@@ -437,6 +492,7 @@ public:
             followTiming_.flush();
         }
         source_->setText("Recorded RGB-D · Following active estimator");
+        mapLabel_->setText("Metric map  /  first-camera frame");
         followTimer_.start(2);
         return true;
     }
@@ -460,7 +516,9 @@ public:
             if (session_["surface_region"].toArray().size()==VertexCount) {
                 mode_->blockSignals(true);
                 const int query=session_["forecast"].toObject()["frame"].toInt(999999);
-                mode_->setCurrentIndex(i>=query ? 2 : i>100 ? 7 : i>66 ? 6 : 0);
+                const bool active=session_["active"].toBool();
+                mode_->setCurrentIndex(i>=query ? 2 : active && i>=8 ? 7 :
+                                       active && i>=5 ? 6 : i>100 ? 7 : i>66 ? 6 : 0);
                 mode_->blockSignals(false);
             }
             showFrame(i);
@@ -480,8 +538,10 @@ private:
         if (rest.size() != VertexCount) return;
         auto* camera = renderer_->GetActiveCamera();
         const Vec focus = vector(rest[72]);
-        camera->SetFocalPoint(focus[0], focus[1], focus[2] - .22);
-        camera->SetPosition(focus[0] - .50, focus[1] - .54, focus[2] - 1.20);
+        const bool active=session_["active"].toBool();
+        camera->SetFocalPoint(focus[0], focus[1], focus[2] - (active ? 0. : .22));
+        camera->SetPosition(focus[0] - (active ? 1.32 : .50), focus[1] - (active ? .62 : .54),
+                            focus[2] - (active ? 1.72 : 1.20));
         camera->SetViewUp(0, -1, 0);
         camera->SetViewAngle(34);
     }
@@ -701,6 +761,7 @@ private:
         vtkNew<vtkCellArray> segments;
         vtkNew<vtkCellArray> current;
         vtkIdType previous = -1;
+        const bool active=session_["active"].toBool();
         QJsonArray landmarks;
         for (int i = 0; i <= index; ++i) {
             const auto row = rows_[i];
@@ -710,12 +771,12 @@ private:
             }
             auto point = vector(row["center"]);
             const auto id = positions->InsertNextPoint(point.data());
-            if (previous >= 0) {
+            if (!active && previous >= 0) {
                 const vtkIdType edge[]{previous, id};
                 segments->InsertNextCell(2, edge);
             }
             previous = id;
-            if (i == index) current->InsertNextCell(1, &id);
+            if (i == index || (active && i%2==1)) current->InsertNextCell(1, &id);
             for (const auto& landmark : row["added"].toArray()) {
                 landmarks.append(landmark);
             }
@@ -732,6 +793,9 @@ private:
         const auto load = row["load"].toObject();
         const auto state = row["state"].toObject();
         const auto material = state["material"].toObject();
+        const auto decision=row["acquisition"].toObject();
+        acquisition_->setDecision(decision);
+        acquisitionLabel_->setVisible(!decision.isEmpty());
         const auto tracks = row["markers"].toArray();
         image_->setFrame(QImage(paths_[index]), tracks);
         setSurface(state, index);
@@ -747,7 +811,9 @@ private:
         plot_->setFrames(rows_, index);
         const auto force = load["newtons"].isDouble()
             ? QString("%1 N").arg(load["newtons"].toDouble(), 0, 'f', 2) : QString("Unavailable");
-        const auto status = row["localization"].toString()=="mechanical" ?
+        const bool active=session_["active"].toBool();
+        const auto status = active && row["valid"].toInt() ? "Surveyed fixture pose" :
+            row["localization"].toString()=="mechanical" ?
             "Pose from predicted shape" : row["valid"].toInt() ? "Tracking" : "Tracking unavailable";
         const auto interval = material["ratio_interval"].toArray();
         const bool conditional = interval.size() == 2 && material["updates"].toInt() > 0;
@@ -767,11 +833,14 @@ private:
         }
         auto event = state["status"].toString("visual control");
         event.replace('_', ' ');
-        details_->setText(QString("<b>%1</b><br>%2 inliers / %3 matches<br>%4 map landmarks · %5 material tracks"
-                                  "<br><br><b>%6</b><br>%7<br>%8 mechanical updates<br>"
-                                  "<br>Modulus ratio<br>%9<br><br>Software service<br>%10 ms")
-                          .arg(status).arg(row["inliers"].toInt()).arg(row["matches"].toInt())
-                          .arg(row["landmarks"].toInt()).arg(tracks.size())
+        const auto support=active ? QString("%1 material tracks in this image").arg(tracks.size()) :
+             QString("%1 inliers / %2 matches<br>%3 map landmarks · %4 material tracks")
+                .arg(row["inliers"].toInt()).arg(row["matches"].toInt())
+                .arg(row["landmarks"].toInt()).arg(tracks.size());
+        details_->setText(QString("<b>%1</b><br>%2"
+                                  "<br><br><b>%3</b><br>%4<br>%5 mechanical updates<br>"
+                                  "<br>Modulus ratio<br>%6<br><br>Software service<br>%7 ms")
+                          .arg(status,support)
                           .arg(load["phase"].toString().toHtmlEscaped(), force)
                           .arg(material["updates"].toInt()).arg(ratio)
                           .arg(row["service_ms"].toDouble(), 0, 'f', 1)
@@ -782,7 +851,8 @@ private:
     CameraImage* image_;
     PosteriorPlot* plot_;
     QComboBox* mode_;
-    QLabel *source_, *legend_, *details_, *clock_, *plotCaption_;
+    QLabel *source_, *legend_, *details_, *clock_, *plotCaption_, *acquisitionLabel_, *mapLabel_;
+    AcquisitionPlot* acquisition_;
     QPushButton* play_;
     QSlider* slider_;
     QTimer timer_, followTimer_;

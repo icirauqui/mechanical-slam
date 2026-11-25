@@ -69,3 +69,11 @@ Prepare the catalogue for a new surveyed tube with `mslam prepare WORKSPACE REST
 | Workspace `experiments/paper5_rgbd_20261125/` | Simulator, fair replay, blind evaluator, external control, timing and figures |
 
 The rig needs initial static visual support, an approximate surveyed reference, metric depth and characterized loading and supports. Mechanical predictions on unsampled nodes are conditional. This release tests local pose recovery and surveyed geometry refinement. It retains prepared topology and does not implement hardware-specific camera drivers. The interchangeable backend interface allows later estimators to receive the same measured events.
+
+## Mechanically informed acquisition
+
+The active research front end uses paired unloaded and loaded RGB-D, rigid fixture registration, and a barycentric surface atlas. The mechanical backend marginalizes shared pose, depth, and calibrated-force modes. Policies select a view and characterized load before its images are rendered. A native replay displays the completed choices and their estimated forecast variance.
+
+Install the optional `active` dependencies with the existing environment. The workspace guide in `docs/paper_5/reproduction/CAMPAIGN3.md` contains the acquisition, scoring, and viewer commands and the scope of the validated rig. The closed-loop driver needs the workspace's prepared operators and synthetic instrument. The application still accepts the first and second campaign replay formats.
+
+The continuous coupled replay also accepts `--events ordered` for deterministic offline inference or `--events queued` for an interactive fit that retains every admitted event. With either mode, `posterior_frame` records the input prefix underlying the committed state. The `coupled_covariance` and `fixed_covariance` arms propagate predictive shape covariance into local pose recovery.

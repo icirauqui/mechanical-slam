@@ -117,7 +117,7 @@ def extrapolate(static, index):
                 "motion",0.,0)
 
 
-def regularized_pose(observed,target,precision,motion,*,mode):
+def regularized_pose(observed,target,precision,motion,*,mode,shape_modes=None):
     """Use a motion prior only when a two-dimensional metric support is present."""
     from scipy.spatial.transform import Rotation
     if motion is None or len(observed)<12:
@@ -126,13 +126,17 @@ def regularized_pose(observed,target,precision,motion,*,mode):
     if np.linalg.svd(centered,compute_uv=False)[1]/np.sqrt(len(centered))<.0045:
         return None
     weight=np.sqrt(precision/np.median(precision)).clip(.30,2.4)
+    whiten=None
+    if shape_modes is not None:
+        from mslam.active.belief import Marginal
+        whiten=Marginal(np.broadcast_to(.00150/weight[:,None], observed.shape),shape_modes)
     def transformed(x):
         R=Rotation.from_rotvec(x[:3]).as_matrix()@motion.rotation
         return observed@R+motion.center+x[3:],R
     def residual(x):
         p,_=transformed(x)
-        return np.r_[((p-target)*weight[:,None]/.00150).ravel(),
-                     x[:3]/.022,x[3:]/.012]
+        e=(p-target)*weight[:,None]/.00150 if whiten is None else whiten(p-target)
+        return np.r_[e.ravel(),x[:3]/.022,x[3:]/.012]
     fit=least_squares(residual,np.zeros(6),loss="huber",max_nfev=16,
                       bounds=([-0.10]*3+[-.045]*3,[.10]*3+[.045]*3))
     points,R=transformed(fit.x)

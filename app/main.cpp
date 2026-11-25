@@ -1,0 +1,777 @@
+#include <QApplication>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPushButton>
+#include <QResizeEvent>
+#include <QSlider>
+#include <QSplitter>
+#include <QSurfaceFormat>
+#include <QTextStream>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <QVTKOpenGLNativeWidget.h>
+#include <vtkActor.h>
+#include <vtkCamera.h>
+#include <vtkCellArray.h>
+#include <vtkCellData.h>
+#include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkNew.h>
+#include <vtkPointData.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
+#include <vtkRenderer.h>
+#include <vtkUnsignedCharArray.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace {
+constexpr int VertexCount = 144;
+using Vec = std::array<double, 3>;
+
+Vec vector(const QJsonValue& value) {
+    const auto a = value.toArray();
+    return {a[0].toDouble(), a[1].toDouble(), a[2].toDouble()};
+}
+
+double norm(const Vec& v) {
+    return std::hypot(v[0], v[1], v[2]);
+}
+
+QString textFile(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return QString::fromUtf8(file.readAll());
+}
+
+QJsonObject jsonObject(const QString& json) {
+    return QJsonDocument::fromJson(json.toUtf8()).object();
+}
+
+QColor colorScale(double value, double maxValue, bool uncertainty) {
+    const double t = std::clamp(value / maxValue, 0., 1.);
+    const QColor dark = uncertainty ? QColor("#3a455f") : QColor("#244962");
+    const QColor light = uncertainty ? QColor("#f398ab") : QColor("#5fdfcd");
+    return QColor::fromRgbF(dark.redF() + (light.redF() - dark.redF()) * t,
+                            dark.greenF() + (light.greenF() - dark.greenF()) * t,
+                            dark.blueF() + (light.blueF() - dark.blueF()) * t);
+}
+
+class CameraImage : public QWidget {
+public:
+    void setFrame(const QImage& image, const QJsonArray& tracks) {
+        image_ = image;
+        tracks_ = tracks;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor("#101824"));
+        if (image_.isNull()) {
+            painter.setPen(QColor("#93a6ba"));
+            painter.drawText(rect(), Qt::AlignCenter, "Registered RGB image");
+            return;
+        }
+        const auto size = image_.size().scaled(this->size(), Qt::KeepAspectRatio);
+        QRect draw((width() - size.width()) / 2, (height() - size.height()) / 2,
+                   size.width(), size.height());
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(draw, image_);
+        for (const auto& item : tracks_) {
+            const auto track = item.toObject();
+            const auto uv = track.value("uv").toArray();
+            const QPointF point(draw.x() + uv[0].toDouble() * size.width() / image_.width(),
+                                draw.y() + uv[1].toDouble() * size.height() / image_.height());
+            painter.setPen(QPen(QColor("#e8fff7"), 1.25));
+            painter.drawEllipse(point, 5., 5.);
+            painter.setPen(QColor("#f7fbff"));
+            painter.drawText(point + QPointF(7., -6.), QString::number(track["id"].toInt()));
+        }
+    }
+
+private:
+    QImage image_;
+    QJsonArray tracks_;
+};
+
+class PosteriorPlot : public QWidget {
+public:
+    PosteriorPlot() { setMinimumHeight(118); }
+
+    void setFrames(const QList<QJsonObject>& rows, int index) {
+        rows_ = rows;
+        index_ = index;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.fillRect(rect(), QColor("#101824"));
+        const QRectF chart(32, 11, width() - 46, height() - 30);
+        const auto y = [&](double value) {
+            return chart.bottom() - chart.height() * (value - .4) / 1.8;
+        };
+        for (double level : {.5, 1., 1.5, 2.}) {
+            p.setPen(QColor("#293a50"));
+            p.drawLine(QPointF(chart.left(), y(level)), QPointF(chart.right(), y(level)));
+            p.setPen(QColor("#9cafc3"));
+            p.drawText(QPointF(5, y(level) + 4), QString::number(level, 'f', 1));
+        }
+        if (rows_.size() < 2 || index_ < 0) {
+            return;
+        }
+        QPolygonF upper, lower, median;
+        for (int i = 0; i <= index_; ++i) {
+            const auto material = rows_[i]["state"].toObject()["material"].toObject();
+            const auto interval = material["ratio_interval"].toArray();
+            if (interval.size() != 2 || material["updates"].toInt() == 0) {
+                continue;
+            }
+            const double x = chart.left() + chart.width() * i / (rows_.size() - 1);
+            upper << QPointF(x, y(interval[1].toDouble()));
+            lower << QPointF(x, y(interval[0].toDouble()));
+            median << QPointF(x, y(material["modulus_ratio"].toDouble()));
+        }
+        if (median.isEmpty()) {
+            return;
+        }
+        std::reverse(lower.begin(), lower.end());
+        upper << lower;
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(77, 183, 176, 58));
+        p.drawPolygon(upper);
+        p.setPen(QPen(QColor("#76e1d2"), 1.6));
+        p.drawPolyline(median);
+        p.drawEllipse(median.last(), 2.5, 2.5);
+    }
+
+private:
+    QList<QJsonObject> rows_;
+    int index_ = -1;
+};
+
+class Viewer : public QMainWindow {
+public:
+    Viewer() {
+        setWindowTitle("Mechanical SLAM");
+        resize(1390, 850);
+        auto* root = new QWidget;
+        auto* layout = new QVBoxLayout(root);
+        layout->setContentsMargins(18, 14, 18, 12);
+        layout->setSpacing(12);
+
+        auto* heading = new QHBoxLayout;
+        auto* title = new QLabel("Mechanical SLAM");
+        title->setObjectName("title");
+        auto* open = new QPushButton("Open replay…");
+        auto* follow = new QPushButton("Follow run…");
+        auto* save = new QPushButton("Screenshot…");
+        heading->addWidget(title);
+        heading->addStretch();
+        heading->addWidget(open);
+        heading->addWidget(follow);
+        heading->addWidget(save);
+        layout->addLayout(heading);
+        source_ = new QLabel("Open an RGB-D replay");
+        source_->setObjectName("muted");
+        layout->addWidget(source_);
+
+        auto* split = new QSplitter;
+        auto* cameraPanel = new QWidget;
+        auto* c = new QVBoxLayout(cameraPanel);
+        c->setContentsMargins(0, 0, 0, 0);
+        c->addWidget(new QLabel("RGB-D camera  /  material marker IDs"));
+        image_ = new CameraImage;
+        image_->setMinimumSize(275, 225);
+        c->addWidget(image_, 1);
+        split->addWidget(cameraPanel);
+
+        auto* worldPanel = new QWidget;
+        auto* w = new QVBoxLayout(worldPanel);
+        w->setContentsMargins(8, 0, 8, 0);
+        w->addWidget(new QLabel("Metric map  /  first-camera frame"));
+        view_ = new QVTKOpenGLNativeWidget;
+        view_->setMinimumSize(400, 330);
+        view_->setRenderWindow(renderWindow_);
+        renderWindow_->AddRenderer(renderer_);
+        renderer_->SetBackground(.065, .091, .136);
+        renderer_->SetBackground2(.13, .19, .27);
+        renderer_->GradientBackgroundOn();
+        renderer_->GetActiveCamera()->SetViewUp(0, -1, 0);
+        w->addWidget(view_, 1);
+        mode_ = new QComboBox;
+        mode_->addItems({"Estimated displacement", "Conditional uncertainty", "Future-load forecast",
+                         "Rest topology", "Static landmarks", "Observed chord strain"});
+        legend_ = new QLabel;
+        legend_->setObjectName("muted");
+        auto* layers = new QHBoxLayout;
+        layers->addWidget(mode_);
+        layers->addWidget(legend_, 1);
+        w->addLayout(layers);
+        split->addWidget(worldPanel);
+
+        auto* sidebar = new QWidget;
+        sidebar->setMinimumWidth(238);
+        auto* s = new QVBoxLayout(sidebar);
+        s->setContentsMargins(8, 0, 0, 0);
+        s->addWidget(new QLabel("Tracking & mechanical state"));
+        details_ = new QLabel;
+        details_->setObjectName("details");
+        details_->setWordWrap(true);
+        details_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        s->addWidget(details_);
+        s->addWidget(new QLabel("Conditional modulus ratio"));
+        plot_ = new PosteriorPlot;
+        s->addWidget(plot_);
+        auto* caption = new QLabel("Posterior median and central interval under the declared model.");
+        caption->setObjectName("muted");
+        caption->setWordWrap(true);
+        s->addWidget(caption);
+        s->addStretch();
+        split->addWidget(sidebar);
+        split->setSizes({435, 655, 245});
+        layout->addWidget(split, 1);
+
+        auto* controls = new QHBoxLayout;
+        play_ = new QPushButton("Play");
+        auto* reset = new QPushButton("Restart");
+        auto* prev = new QPushButton("◀ Frame");
+        auto* next = new QPushButton("Frame ▶");
+        slider_ = new QSlider(Qt::Horizontal);
+        slider_->setRange(0, 0);
+        clock_ = new QLabel("—");
+        controls->addWidget(play_);
+        controls->addWidget(reset);
+        controls->addWidget(prev);
+        controls->addWidget(next);
+        controls->addWidget(slider_, 1);
+        controls->addWidget(clock_);
+        layout->addLayout(controls);
+        setCentralWidget(root);
+        setStyleSheet(
+            "QWidget{background:#182333;color:#e3eaf2;font-size:13px}"
+            "QLabel#title{font-size:25px;font-weight:700;letter-spacing:.3px;color:#f2f8ff}"
+            "QLabel#muted{color:#a4b7ca;font-size:11px}"
+            "QLabel#details{color:#dce8f6;line-height:130%;background:#101824;padding:12px}"
+            "QPushButton,QComboBox{padding:7px 12px;border:1px solid #3c546e;border-radius:5px;"
+            "background:#26364a;min-height:16px}"
+            "QPushButton:hover,QComboBox:hover{background:#344961}"
+            "QSlider::groove:horizontal{height:4px;background:#3c5168;border-radius:2px}"
+            "QSlider::handle:horizontal{background:#76e1d2;width:15px;margin:-5px 0;border-radius:7px}"
+            "QSplitter::handle{background:#24374e;width:2px}");
+
+        addActor(surface_, surfaceMapper_, surfaceActor_, {.28, .62, .71});
+        addActor(markers_, markerMapper_, markerActor_, {.96, .88, .40});
+        addActor(path_, pathMapper_, pathActor_, {.36, .75, .94});
+        addActor(staticMap_, staticMapper_, staticActor_, {.52, .68, .83});
+        addActor(chords_, chordMapper_, chordActor_, {.85, .81, .45});
+        chordMapper_->SetScalarModeToUseCellData();
+        chordMapper_->SetColorModeToDirectScalars();
+        chordActor_->GetProperty()->SetLineWidth(4.);
+        chordActor_->VisibilityOff();
+        surfaceMapper_->SetScalarModeToUsePointData();
+        surfaceMapper_->SetColorModeToDirectScalars();
+        surfaceActor_->GetProperty()->EdgeVisibilityOn();
+        surfaceActor_->GetProperty()->SetEdgeColor(.19, .30, .41);
+        surfaceActor_->GetProperty()->SetAmbient(.56);
+        surfaceActor_->GetProperty()->SetDiffuse(.44);
+        pathActor_->GetProperty()->SetLineWidth(2.8);
+        pathActor_->GetProperty()->SetPointSize(7.);
+        markerActor_->GetProperty()->SetPointSize(9.);
+        staticActor_->GetProperty()->SetPointSize(3.);
+
+        connect(open, &QPushButton::clicked, this, [this] {
+            const auto run = QFileDialog::getExistingDirectory(this, "Select a replay output");
+            if (run.isEmpty()) return;
+            const auto sequence = QFileDialog::getExistingDirectory(this, "Select its RGB-D sequence");
+            if (!sequence.isEmpty() && !load(run, sequence)) {
+                QMessageBox::warning(this, "Replay could not be opened",
+                                     "The sequence and output must contain matching frame manifests.");
+            }
+        });
+        connect(follow, &QPushButton::clicked, this, [this] {
+            const auto run = QFileDialog::getExistingDirectory(this, "Select an active replay output");
+            if (run.isEmpty()) return;
+            const auto sequence = QFileDialog::getExistingDirectory(this, "Select its RGB-D sequence");
+            if (!sequence.isEmpty() && !startFollowing(run, sequence, {})) {
+                QMessageBox::warning(this, "Replay could not be followed", "Missing image manifest.");
+            }
+        });
+        connect(save, &QPushButton::clicked, this, [this] {
+            const auto path = QFileDialog::getSaveFileName(this, "Save screenshot",
+                                                          "mechanical-slam.png", "PNG (*.png)");
+            if (!path.isEmpty()) {
+                grab().save(path);
+            }
+        });
+        connect(slider_, &QSlider::valueChanged, this, [this](int index) { showFrame(index); });
+        connect(mode_, &QComboBox::currentIndexChanged, this, [this] { showFrame(slider_->value()); });
+        connect(reset, &QPushButton::clicked, this, [this] {
+            setPlaying(false);
+            slider_->setValue(0);
+        });
+        connect(prev, &QPushButton::clicked, this, [this] {
+            setPlaying(false);
+            slider_->setValue(slider_->value() - 1);
+        });
+        connect(next, &QPushButton::clicked, this, [this] {
+            setPlaying(false);
+            slider_->setValue(slider_->value() + 1);
+        });
+        connect(play_, &QPushButton::clicked, this, [this] {
+            setPlaying(!timer_.isActive());
+        });
+        followTimer_.setTimerType(Qt::PreciseTimer);
+        connect(&followTimer_, &QTimer::timeout, this, [this] { poll(); });
+        timer_.setTimerType(Qt::PreciseTimer);
+        connect(&timer_, &QTimer::timeout, this, [this] {
+            if (slider_->value() == slider_->maximum()) {
+                setPlaying(false);
+                return;
+            }
+            slider_->setValue(slider_->value() + 1);
+        });
+    }
+
+    bool load(const QString& run, const QString& sequence) {
+        const auto session = jsonObject(textFile(QDir(run).filePath("session.json")));
+        const auto lines = textFile(QDir(run).filePath("frames.jsonl")).split('\n', Qt::SkipEmptyParts);
+        const auto images = textFile(QDir(sequence).filePath("images.txt")).split('\n', Qt::SkipEmptyParts);
+        if (lines.empty() || lines.size() != images.size() ||
+            session["frames"].toInt() != lines.size()) {
+            return false;
+        }
+        QList<QJsonObject> rows;
+        QStringList paths;
+        for (int i = 0; i < lines.size(); ++i) {
+            const auto row = jsonObject(lines[i]);
+            if (row.isEmpty() || row["frame"].toInt(-1) != i) {
+                return false;
+            }
+            rows.push_back(row);
+            paths.push_back(QDir(sequence).filePath(images[i].section(' ', 0, 0)));
+        }
+        stopFollowing();
+        setPlaying(false);
+        paths_ = paths;
+        rows_ = rows;
+        session_ = session;
+        const auto instrument = jsonObject(textFile(QDir(sequence).filePath("instrument.json")));
+        source_->setText(QString("%1   /   %2   /   %3 estimator")
+                         .arg(instrument["source"].toString("Recorded RGB-D"),
+                              QFileInfo(sequence).dir().dirName(), session["arm"].toString()));
+        slider_->setRange(0, static_cast<int>(rows.size() - 1));
+        slider_->setValue(0);
+        const auto rest = session_["rest_m"].toArray();
+        aimCamera();
+        showFrame(0);
+        if (rest.isEmpty()) {
+            renderer_->ResetCamera();
+            renderWindow_->Render();
+        }
+        return true;
+    }
+
+    bool startFollowing(const QString& run, const QString& sequence, const QString& timing) {
+        const auto images = textFile(QDir(sequence).filePath("images.txt")).split('\n', Qt::SkipEmptyParts);
+        if (images.isEmpty()) return false;
+        stopFollowing();
+        setPlaying(false);
+        session_ = {};
+        rows_.clear();
+        paths_.clear();
+        for (const auto& image : images) paths_.push_back(QDir(sequence).filePath(image.section(' ', 0, 0)));
+        followDirectory_ = run;
+        followFrames_.setFileName(QDir(run).filePath("frames.jsonl"));
+        if (!timing.isEmpty()) {
+            followTiming_.setFileName(timing);
+            if (!followTiming_.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return false;
+            followTiming_.write("frame,visualization_ms,scheduled_to_render_ms\n");
+            followTiming_.flush();
+        }
+        source_->setText("Recorded RGB-D · Following active estimator");
+        followTimer_.start(2);
+        return true;
+    }
+
+    void capture(const QString& directory) {
+        if (rows_.empty() || !QDir().mkdir(directory)) {
+            throw std::runtime_error("capture needs a new output directory and a loaded replay");
+        }
+        QFile timing(QDir(directory).filePath("viewer.csv"));
+        if (!timing.open(QIODevice::WriteOnly)) {
+            throw std::runtime_error("cannot open viewer timing output");
+        }
+        QTextStream output(&timing);
+        output << "frame,visualization_ms\n";
+        for (int i = 0; i < rows_.size(); ++i) {
+            QElapsedTimer watch;
+            watch.start();
+            slider_->blockSignals(true);
+            slider_->setValue(i);
+            slider_->blockSignals(false);
+            showFrame(i);
+            QApplication::processEvents();
+            const double elapsed = watch.nsecsElapsed() / 1.e6;
+            output << i << "," << elapsed << "\n";
+            const auto path = QDir(directory).filePath(QString("%1.png").arg(i, 4, 10, QChar('0')));
+            if (!grab().save(path)) {
+                throw std::runtime_error("cannot save native capture frame");
+            }
+        }
+    }
+
+private:
+    void aimCamera() {
+        const auto rest = session_["rest_m"].toArray();
+        if (rest.size() != VertexCount) return;
+        auto* camera = renderer_->GetActiveCamera();
+        const Vec focus = vector(rest[72]);
+        camera->SetFocalPoint(focus[0], focus[1], focus[2] - .22);
+        camera->SetPosition(focus[0] - .50, focus[1] - .54, focus[2] - 1.20);
+        camera->SetViewUp(0, -1, 0);
+        camera->SetViewAngle(34);
+    }
+
+    void stopFollowing() {
+        followTimer_.stop();
+        followFrames_.close();
+        followTiming_.close();
+    }
+
+    void poll() {
+        if (!followFrames_.isOpen() && !followFrames_.open(QIODevice::ReadOnly)) return;
+        const bool needAim = session_["rest_m"].toArray().isEmpty();
+        const QString preview = QDir(followDirectory_).filePath("preview.json");
+        if (QFileInfo(preview).isFile()) session_ = jsonObject(textFile(preview));
+        if (needAim) aimCamera();
+        while (!followFrames_.atEnd()) {
+            const auto position = followFrames_.pos();
+            const auto line = followFrames_.readLine();
+            if (!line.endsWith('\n')) {
+                followFrames_.seek(position);
+                break;
+            }
+            const auto row = QJsonDocument::fromJson(line).object();
+            if (row.isEmpty() || row["frame"].toInt(-1) != rows_.size() ||
+                rows_.size() >= paths_.size()) {
+                qCritical("Invalid frame order in the active replay.");
+                QApplication::exit(1);
+                return;
+            }
+            rows_.append(row);
+            const int index = static_cast<int>(rows_.size() - 1);
+            slider_->blockSignals(true);
+            slider_->setMaximum(index);
+            slider_->setValue(index);
+            slider_->blockSignals(false);
+            QElapsedTimer watch;
+            watch.start();
+            showFrame(index);
+            const double visualization = watch.nsecsElapsed() / 1.e6;
+            const double scheduled = row["scheduled_epoch_ms"].toDouble();
+            const double delay = scheduled > 0. ? QDateTime::currentMSecsSinceEpoch() - scheduled : -1.;
+            if (followTiming_.isOpen()) {
+                followTiming_.write(QString("%1,%2,%3\n").arg(index).arg(visualization)
+                                    .arg(delay).toUtf8());
+                followTiming_.flush();
+            }
+        }
+        const auto final = jsonObject(textFile(QDir(followDirectory_).filePath("session.json")));
+        if (!final.isEmpty() && final["frames"].toInt() == rows_.size()) {
+            const bool exitOnFinish = followTiming_.isOpen();
+            session_ = final;
+            source_->setText("Recorded RGB-D · Replay complete");
+            stopFollowing();
+            if (exitOnFinish) QApplication::quit();
+        }
+    }
+
+    void addActor(vtkPolyData* data, vtkPolyDataMapper* mapper, vtkActor* actor, const Vec& color) {
+        mapper->SetInputData(data);
+        actor->SetMapper(mapper);
+        actor->GetProperty()->SetColor(color[0], color[1], color[2]);
+        renderer_->AddActor(actor);
+    }
+
+    void setPlaying(bool playing) {
+        if (playing && !rows_.empty()) {
+            if (slider_->value() == slider_->maximum()) slider_->setValue(0);
+            const auto first = rows_.front()["load"].toObject()["t_s"].toDouble();
+            const auto last = rows_.back()["load"].toObject()["t_s"].toDouble(first);
+            const auto stepMs = std::clamp(qRound(1000 * (last - first) /
+                                                 std::max<qsizetype>(1, rows_.size() - 1)), 10, 1000);
+            timer_.start(stepMs);
+        } else {
+            timer_.stop();
+        }
+        play_->setText(timer_.isActive() ? "Pause" : "Play");
+    }
+
+    void setSurface(const QJsonObject& state, int i) {
+        const int selection = mode_->currentIndex();
+        const auto rest = session_["rest_m"].toArray();
+        const auto shape = session_["faces"].toArray();
+        const auto forecast = session_["forecast"].toObject();
+        const bool available = selection != 2 || i >= forecast["frame"].toInt(999999);
+        auto displacement = state["estimated_displacement"].toArray();
+        auto uncertainty = state["std_m"].toArray();
+        if (selection == 2) {
+            displacement = available ? forecast["displacement"].toArray() : QJsonArray{};
+        }
+        const bool isUncertainty = selection == 1;
+        if (selection == 0 || selection == 2) {
+            legend_->setText(displacement.isEmpty() ? "Estimate unavailable" : "Magnitude   0–8 mm");
+        } else if (selection == 1) {
+            legend_->setText(uncertainty.isEmpty() ? "Dispersion unavailable" : "Model SD   0–1 mm");
+        } else {
+            legend_->setText(selection == 3 ? "Surveyed rest surface" :
+                             selection == 4 ? "RGB-D keyframe landmarks" :
+                                              "Compression −1.2%   /   Tension +1.2%");
+        }
+        setVisibility(selection, rest.size() == VertexCount, !displacement.isEmpty(),
+                      !uncertainty.isEmpty());
+        if (!surfaceActor_->GetVisibility()) return;
+        vtkNew<vtkPoints> points;
+        vtkNew<vtkUnsignedCharArray> colors;
+        colors->SetNumberOfComponents(3);
+        for (int j = 0; j < rest.size(); ++j) {
+            const auto p = vector(rest[j]);
+            const auto d = j < displacement.size() && selection != 3 ? vector(displacement[j]) : Vec{};
+            const auto magnitude = isUncertainty ? uncertainty[j].toDouble() : norm(d);
+            const auto color = colorScale(magnitude, isUncertainty ? .001 : .008, isUncertainty);
+            const unsigned char rgb[]{static_cast<unsigned char>(color.red()),
+                                      static_cast<unsigned char>(color.green()),
+                                      static_cast<unsigned char>(color.blue())};
+            points->InsertNextPoint(p[0] + d[0], p[1] + d[1], p[2] + d[2]);
+            colors->InsertNextTypedTuple(rgb);
+        }
+        vtkNew<vtkCellArray> triangles;
+        for (const auto& item : shape) {
+            const auto face = item.toArray();
+            vtkIdType ids[]{face[0].toInt(), face[1].toInt(), face[2].toInt()};
+            triangles->InsertNextCell(3, ids);
+        }
+        surface_->SetPoints(points);
+        surface_->SetPolys(triangles);
+        surface_->GetPointData()->SetScalars(colors);
+        if (selection == 3) surfaceActor_->GetProperty()->SetRepresentationToWireframe();
+        else surfaceActor_->GetProperty()->SetRepresentationToSurface();
+    }
+
+    void setVisibility(int layer, bool haveRest, bool haveDisplacement, bool haveUncertainty) {
+        surfaceActor_->SetVisibility(haveRest && (layer == 3 || (layer == 1 && haveUncertainty) ||
+                                                   ((layer == 0 || layer == 2) && haveDisplacement)));
+        markerActor_->SetVisibility(layer != 2 && layer != 4 && layer != 5);
+        chordActor_->SetVisibility(layer == 5);
+        staticActor_->SetVisibility(layer == 4 || !haveRest);
+    }
+
+    void setChords(const QJsonObject& state) {
+        const auto ids = state["observed_ids"].toArray();
+        const auto positions = state["measured_surface"].toArray();
+        const auto displacements = state["observed_displacement"].toArray();
+        vtkNew<vtkPoints> points;
+        vtkNew<vtkCellArray> edges;
+        vtkNew<vtkUnsignedCharArray> colors;
+        colors->SetNumberOfComponents(3);
+        std::array<int, 9> index;
+        index.fill(-1);
+        for (int i = 0; i < ids.size(); ++i) {
+            const int id = ids[i].toInt(-1);
+            if (id >= 0 && id < static_cast<int>(index.size())) index[id] = i;
+        }
+        for (int id = 0; id < 6; ++id) {
+            const int a = index[id], b = index[id + 3];
+            if (a < 0 || b < 0) continue;
+            const Vec pa = vector(positions[a]), pb = vector(positions[b]);
+            const Vec da = vector(displacements[a]), db = vector(displacements[b]);
+            Vec rest, current;
+            for (int k = 0; k < 3; ++k) {
+                current[k] = pb[k] - pa[k];
+                rest[k] = current[k] - db[k] + da[k];
+            }
+            if (norm(rest) <= 1.e-9) continue;
+            const double strain = norm(current) / norm(rest) - 1.;
+            const double t = std::min(std::abs(strain) / .012, 1.);
+            const QColor end = strain < 0. ? QColor("#69b9ee") : QColor("#ff956b");
+            const QColor base("#c9d2db");
+            const unsigned char rgb[]{static_cast<unsigned char>(base.red() + (end.red()-base.red())*t),
+                                      static_cast<unsigned char>(base.green() + (end.green()-base.green())*t),
+                                      static_cast<unsigned char>(base.blue() + (end.blue()-base.blue())*t)};
+            const vtkIdType line[]{points->InsertNextPoint(pa.data()),
+                                   points->InsertNextPoint(pb.data())};
+            edges->InsertNextCell(2, line);
+            colors->InsertNextTypedTuple(rgb);
+        }
+        chords_->SetPoints(points);
+        chords_->SetLines(edges);
+        chords_->GetCellData()->SetScalars(colors);
+    }
+
+    void setPoints(vtkPolyData* data, const QJsonArray& entries) {
+        vtkNew<vtkPoints> points;
+        vtkNew<vtkCellArray> vertices;
+        for (const auto& value : entries) {
+            auto p = vector(value);
+            auto id = points->InsertNextPoint(p.data());
+            vertices->InsertNextCell(1, &id);
+        }
+        data->SetPoints(points);
+        data->SetVerts(vertices);
+    }
+
+    void setPath(int index) {
+        vtkNew<vtkPoints> positions;
+        vtkNew<vtkCellArray> segments;
+        vtkNew<vtkCellArray> current;
+        vtkIdType previous = -1;
+        QJsonArray landmarks;
+        for (int i = 0; i <= index; ++i) {
+            const auto row = rows_[i];
+            if (!row["valid"].toInt()) {
+                previous = -1;
+                continue;
+            }
+            auto point = vector(row["center"]);
+            const auto id = positions->InsertNextPoint(point.data());
+            if (previous >= 0) {
+                const vtkIdType edge[]{previous, id};
+                segments->InsertNextCell(2, edge);
+            }
+            previous = id;
+            if (i == index) current->InsertNextCell(1, &id);
+            for (const auto& landmark : row["added"].toArray()) {
+                landmarks.append(landmark);
+            }
+        }
+        path_->SetPoints(positions);
+        path_->SetLines(segments);
+        path_->SetVerts(current);
+        if (staticActor_->GetVisibility()) setPoints(staticMap_, landmarks);
+    }
+
+    void showFrame(int index) {
+        if (index < 0 || index >= rows_.size()) return;
+        const auto row = rows_[index];
+        const auto load = row["load"].toObject();
+        const auto state = row["state"].toObject();
+        const auto material = state["material"].toObject();
+        const auto tracks = row["markers"].toArray();
+        image_->setFrame(QImage(paths_[index]), tracks);
+        setSurface(state, index);
+        if (chordActor_->GetVisibility()) setChords(state);
+        QJsonArray markerPoints;
+        for (const auto& marker : tracks) markerPoints.append(marker.toObject()["xyz"]);
+        setPoints(markers_, markerPoints);
+        setPath(index);
+        renderer_->ResetCameraClippingRange();
+        renderWindow_->Render();
+        clock_->setText(QString("%1 / %2   ·   %3 s")
+                        .arg(index + 1).arg(rows_.size()).arg(load["t_s"].toDouble(), 0, 'f', 2));
+        plot_->setFrames(rows_, index);
+        const auto force = load["newtons"].isDouble()
+            ? QString("%1 N").arg(load["newtons"].toDouble(), 0, 'f', 2) : QString("Unavailable");
+        const auto status = row["valid"].toInt() ? "Tracking" : "Tracking unavailable";
+        const auto interval = material["ratio_interval"].toArray();
+        const bool conditional = interval.size() == 2 && material["updates"].toInt() > 0;
+        const auto ratio = conditional
+            ? QString("%1  [%2, %3]%4").arg(material["modulus_ratio"].toDouble(), 0, 'f', 2)
+                .arg(interval[0].toDouble(), 0, 'f', 2).arg(interval[1].toDouble(), 0, 'f', 2)
+                .arg(material["informative"].toBool() ? "" : "  ·  unresolved")
+            : QString("Unavailable");
+        auto event = state["status"].toString("visual control");
+        event.replace('_', ' ');
+        details_->setText(QString("<b>%1</b><br>%2 inliers / %3 matches<br>%4 map landmarks · %5 tags"
+                                  "<br><br><b>%6</b><br>%7<br>%8 mechanical updates<br>"
+                                  "<br>Modulus ratio<br>%9<br><br>Software service<br>%10 ms")
+                          .arg(status).arg(row["inliers"].toInt()).arg(row["matches"].toInt())
+                          .arg(row["landmarks"].toInt()).arg(tracks.size())
+                          .arg(load["phase"].toString().toHtmlEscaped(), force)
+                          .arg(material["updates"].toInt()).arg(ratio)
+                          .arg(row["service_ms"].toDouble(), 0, 'f', 1)
+                          + "<br>" + event.toHtmlEscaped());
+    }
+
+    QVTKOpenGLNativeWidget* view_;
+    CameraImage* image_;
+    PosteriorPlot* plot_;
+    QComboBox* mode_;
+    QLabel *source_, *legend_, *details_, *clock_;
+    QPushButton* play_;
+    QSlider* slider_;
+    QTimer timer_, followTimer_;
+    QFile followFrames_, followTiming_;
+    QString followDirectory_;
+    QJsonObject session_;
+    QList<QJsonObject> rows_;
+    QStringList paths_;
+    vtkNew<vtkGenericOpenGLRenderWindow> renderWindow_;
+    vtkNew<vtkRenderer> renderer_;
+    vtkNew<vtkPolyData> surface_, markers_, path_, staticMap_, chords_;
+    vtkNew<vtkPolyDataMapper> surfaceMapper_, markerMapper_, pathMapper_, staticMapper_, chordMapper_;
+    vtkNew<vtkActor> surfaceActor_, markerActor_, pathActor_, staticActor_, chordActor_;
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+    QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
+    QApplication app(argc, argv);
+    const auto args = app.arguments();
+    Viewer viewer;
+    if (args.size() == 5 && args[1] == "--follow") {
+        viewer.show();
+        if (!viewer.startFollowing(args[2], args[3], args[4])) {
+            qCritical("Unable to follow the active replay.");
+            return 1;
+        }
+        return app.exec();
+    }
+    if (args.size() != 1 && (args.size() != 3 && (args.size() != 5 || args[3] != "--capture"))) {
+        qCritical("Usage: mslam-viewer [REPLAY_DIRECTORY SEQUENCE_DIRECTORY [--capture NEW_DIRECTORY]]");
+        qCritical("       mslam-viewer --follow REPLAY_DIRECTORY SEQUENCE_DIRECTORY TIMING_CSV");
+        return 2;
+    }
+    viewer.show();
+    if (args.size() >= 3 && !viewer.load(args[1], args[2])) {
+        qCritical("Unable to open the requested replay.");
+        return 1;
+    }
+    if (args.size() == 5) {
+        QTimer::singleShot(250, &viewer, [&] {
+            try {
+                viewer.capture(args[4]);
+                app.quit();
+            } catch (const std::exception& error) {
+                qCritical("%s", error.what());
+                app.exit(1);
+            }
+        });
+    }
+    return app.exec();
+}

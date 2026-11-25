@@ -134,3 +134,22 @@ factors. `mslam.active.loss_design` compares a two-observation finite belief
 policy against exhaustive fixed design. Their qualification is
 a controlled beam experiment. The existing native camera pipeline and
 replaceable nonlinear mechanics retain their existing interfaces.
+
+### Revision with uncertain response strength
+
+Add --revision-amplitude-sd 0.35 to marginalize one Gaussian multiplier
+shared across all packets for each declared rival field. The prior
+location is one. Add --revision-amplitude-nonnegative if the sign of the
+response is physically specified. The interval then bounds a Bayes factor
+against the declared baseline. Unit-amplitude likelihood ratios remain the
+default. Raw reads are counted per emitted comparison and rival. Repeated
+diagnostics can reread the same packet, so these counts are distinct from
+distinct whole-session I/O. Fixed whitening, the same measurement support
+and the declared baseline are part of the calculation.
+
+mslam.active.gaussian_design implements a two-slot class-decision planner
+with shared Gaussian nuisance coordinates and an explicit cost for an
+unresolved model. It compares contingent choices with an exhaustive list
+of feasible fixed sequences. Run the complete simulated RGB-D loop from
+the parent workspace using the independent Paper 5 reproduction guide.
+The real camera and the virtual fixture use different acquisition sources.

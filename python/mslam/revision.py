@@ -5,9 +5,11 @@ A caller that changes this contract must recover the original measurements.
 """
 
 from dataclasses import dataclass
-from math import fsum
+from hashlib import sha256
+from math import fsum, log1p
 
 import numpy as np
+from scipy.special import log_ndtr
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ class RevisionEvidence:
     contract: str
     coordinates: np.ndarray
     radii: np.ndarray
+    layout_id: str
 
     @property
     def bytes(self):
@@ -52,6 +55,11 @@ class RevisionGeometry:
         self.contract = contract
         self.basis = q
         self.starts = np.arange(blocks) * len(q) // blocks
+        self.starts.setflags(write=False)
+        signature = sha256(np.asarray(q.shape, dtype="<i8").tobytes())
+        signature.update(np.asarray(q, dtype="<f8").tobytes())
+        signature.update(np.asarray(self.starts, dtype="<i8").tobytes())
+        self.layout_id = signature.hexdigest()
 
     def _check(self, vector):
         vector = np.asarray(vector, dtype=float)
@@ -67,20 +75,23 @@ class RevisionGeometry:
         return np.sqrt(np.add.reduceat(residual**2, self.starts))
 
     def retain(self, data):
-        """Keep enough to evaluate absolute scores within the nominal span."""
+        """Keep coordinates and complement energy within the nominal span."""
         coords, residual = self._split(self._check(data))
         radii = self._radii(residual)
         coords.setflags(write=False)
         radii.setflags(write=False)
-        return RevisionEvidence(self.contract, coords, radii)
+        return RevisionEvidence(self.contract, coords, radii, self.layout_id)
 
     def comparison(self, a, b):
         """Prepare a repeated log likelihood ratio query, a versus b."""
         a, b = self._check(a), self._check(b)
         diff = a - b
         coords, residual = self._split(diff)
-        return RevisionQuery(self.contract, coords, self._radii(residual),
-                             -0.5 * float(diff @ (a + b)), diff)
+        # With finite orthogonality error, the sum of the two split inner
+        # products needs a Gram correction: c.T @ (2I - Q.T @ Q) @ p.
+        corrected = coords - (self.basis.T @ (self.basis @ coords) - coords)
+        return RevisionQuery(self.contract, corrected, self._radii(residual),
+                             -0.5 * float(diff @ (a + b)), diff, self.layout_id)
 
 
 @dataclass(frozen=True)
@@ -90,9 +101,10 @@ class RevisionQuery:
     radii: np.ndarray
     offset: float
     difference: np.ndarray
+    layout_id: str
 
     def interval(self, evidence):
-        if evidence.contract != self.contract or self.radii.shape != evidence.radii.shape:
+        if evidence.contract != self.contract or evidence.layout_id != self.layout_id:
             raise ValueError("observations and model proposal use different contracts")
         return LogOddsInterval(float(self.coordinates @ evidence.coordinates) + self.offset,
                                float(self.radii @ evidence.radii))
@@ -112,11 +124,60 @@ def revise(queries, evidence, *, prior_log_odds=0., threshold=0., budget=0, load
     For independent fixed-covariance packets, largest radius first minimizes
     the worst-case remaining width for every equal-cost read budget.
     """
-    if len(queries) != len(evidence) or budget < 0 or (budget and load is None):
+    return _selective(queries, evidence, lambda x: x, prior_log_odds, threshold, budget, load, order)
+
+
+def revise_amplitude(queries, evidence, *, mean, sd, nonnegative=False, prior_log_odds=0.,
+                     threshold=0., budget=0, load=None, order=None):
+    """Integrate one Gaussian rival amplitude shared across all packets.
+
+    Each query compares the baseline plus the unit-amplitude response with
+    the baseline. Packet noise is independent conditional on the amplitude.
+    The resulting alternative has a rank-one predictive covariance change
+    coupling all packets. With nonnegative=True, truncate the prior at zero
+    to exclude sign-reversed responses.
+    """
+    if not np.isfinite(mean) or not np.isfinite(sd) or sd < 0. or (nonnegative and sd == 0. and mean < 0.):
+        raise ValueError("invalid Gaussian amplitude prior")
+    information = fsum(float(query.difference @ query.difference) for query in queries)
+    variance = sd**2
+    scale = 1. + variance * information
+    normalize = log_ndtr(mean/sd) if nonnegative and sd > 0. else 0.
+
+    def marginal(fixed):
+        # The fixed-amplitude unit query includes a -information/2 term.
+        statistic = fixed.center + .5 * information
+        low, high = statistic - fixed.radius, statistic + fixed.radius
+
+        def evaluate(t):
+            log_ratio = (mean*t - .5*mean**2*information - .5*log1p(variance*information)
+                         + .5*(variance/scale)*(t-mean*information)**2)
+            if nonnegative and sd > 0.:
+                log_ratio += log_ndtr((mean+variance*t)/(sd*np.sqrt(scale)))-normalize
+            return log_ratio
+
+        minimum, maximum = sorted((evaluate(low), evaluate(high)))
+        if variance and not nonnegative:
+            vertex = -mean/variance
+            if low < vertex < high:
+                minimum = evaluate(vertex)
+        return LogOddsInterval((minimum+maximum)/2., (maximum-minimum)/2.)
+
+    return _selective(queries, evidence, marginal, prior_log_odds, threshold, budget, load, order)
+
+
+def _selective(queries, evidence, transform, prior_log_odds, threshold, budget, load, order):
+    if (len(queries) != len(evidence) or budget < 0 or (budget and load is None)
+            or not np.isfinite(prior_log_odds) or not np.isfinite(threshold)):
         raise ValueError("invalid packet counts, read budget or archive loader")
     intervals = [query.interval(packet) for query, packet in zip(queries, evidence)]
-    combined = LogOddsInterval(prior_log_odds + fsum(x.center for x in intervals),
-                               fsum(x.radius for x in intervals))
+
+    def combine():
+        result = transform(LogOddsInterval(fsum(x.center for x in intervals),
+                                           fsum(x.radius for x in intervals)))
+        return LogOddsInterval(prior_log_odds + result.center, result.radius)
+
+    combined = combine()
     attempts = []
     if order is None:
         order = sorted(range(len(intervals)), key=lambda i: intervals[i].radius, reverse=True)
@@ -129,21 +190,25 @@ def revise(queries, evidence, *, prior_log_odds=0., threshold=0., budget=0, load
         attempts.append((i, data is not None))
         if data is not None:
             intervals[i] = LogOddsInterval(queries[i].full(data), 0.)
-            combined = LogOddsInterval(prior_log_odds + fsum(x.center for x in intervals),
-                                       fsum(x.radius for x in intervals))
+            combined = combine()
     return combined, attempts
 
 
 class RevisionReplay:
     """Causal diagnostic of specified mean alternatives against a nominal response."""
 
-    def __init__(self, alternatives, *, reads=0, archive=None):
+    def __init__(self, alternatives, *, reads=0, archive=None, amplitude_sd=None,
+                 amplitude_nonnegative=False):
         if alternatives < 1 or reads < 0 or (reads and archive is None):
             raise ValueError("an archive is needed for enabled rereads")
+        if amplitude_sd is not None and (not np.isfinite(amplitude_sd) or amplitude_sd < 0.):
+            raise ValueError("invalid rival amplitude deviation")
         self.queries = [[] for _ in range(alternatives)]
         self.evidence = []
         self.reads = reads
         self.archive = archive
+        self.amplitude_sd = amplitude_sd
+        self.amplitude_nonnegative = amplitude_nonnegative
         self.events = []
         if self.archive is not None:
             self.archive.mkdir()
@@ -172,12 +237,19 @@ class RevisionReplay:
 
         alternatives = []
         for queries in self.queries:
-            result, attempts = revise(queries, self.evidence, budget=self.reads,
-                                      load=load if self.reads else None)
+            options = dict(budget=self.reads, load=load if self.reads else None)
+            if self.amplitude_sd is None:
+                result, attempts = revise(queries, self.evidence, **options)
+            else:
+                result, attempts = revise_amplitude(queries, self.evidence, mean=1.,
+                                                    sd=self.amplitude_sd,
+                                                    nonnegative=self.amplitude_nonnegative, **options)
             alternatives.append(dict(lower=result.center-result.radius,
                                      upper=result.center+result.radius,
                                      decision=result.decision(),
                                      rereads=sum(ok for _,ok in attempts),
                                      attempted_rereads=len(attempts)))
         return dict(compact_bytes=sum(p.bytes for p in self.evidence),
-                    packets=len(self.events), alternatives=alternatives)
+                    packets=len(self.events), alternatives=alternatives,
+                    shared_rival_amplitude_sd=self.amplitude_sd,
+                    rival_amplitude_nonnegative=self.amplitude_nonnegative)

@@ -45,7 +45,8 @@ def _read_pair(root, event, depth_unit):
     return Pair(*images,float(event["force_scale"]))
 
 
-def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_response=None, revision_reads=None):
+def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_response=None,
+           revision_reads=None, revision_amplitude_sd=None, revision_amplitude_nonnegative=False):
     intrinsic=np.array([[camera["fx"],0.,camera["cx"]],[0.,camera["fy"],camera["cy"]],[0.,0.,1.]])
     atlas=Atlas(model.rest)
     if backend not in ("dense","compressed"):
@@ -59,10 +60,15 @@ def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_
     inverse=(CompressedInverse if compact else JointInverse)(model,force_sd=.035)
     if revision_reads is not None and (rival_response is None or revision_reads < 0):
         raise ValueError("revision needs declared rivals and a nonnegative reread budget")
+    if revision_amplitude_sd is not None and revision_reads is None:
+        raise ValueError("rival amplitude uncertainty requires revision to be enabled")
+    if revision_amplitude_nonnegative and revision_amplitude_sd is None:
+        raise ValueError("a nonnegative rival amplitude requires an amplitude deviation")
     out.mkdir()
     revision = None if revision_reads is None else RevisionReplay(
         rival_response.shape[-1], reads=revision_reads,
-        archive=out/"revision-archive" if revision_reads else None)
+        archive=out/"revision-archive" if revision_reads else None,
+        amplitude_sd=revision_amplitude_sd, amplitude_nonnegative=revision_amplitude_nonnegative)
     previous=-1
     with Updates(inverse.fit) as worker, (out/"events.jsonl").open("x") as log:
         for row in rows:
@@ -135,6 +141,10 @@ def main():
     parser.add_argument("--rivals",type=Path,help="NPZ with surveyed rival field columns named fields_m")
     parser.add_argument("--revision-reads", type=int,
                         help="enable bounded comparison of declared rivals, with this reread budget")
+    parser.add_argument("--revision-amplitude-sd", type=float,
+                        help="marginalize a common N(1, sd²) amplitude for each rival")
+    parser.add_argument("--revision-amplitude-nonnegative", action="store_true",
+                        help="truncate the rival amplitude prior at zero")
     a=parser.parse_args()
     spec=json.loads(a.manifest.read_text())
     rivals=None
@@ -142,7 +152,9 @@ def main():
         with np.load(a.rivals,allow_pickle=False) as data:
             rivals=data["fields_m"]
     replay(a.manifest,spec["camera"],Response.read(a.response),spec["events"],spec["query"],a.output,
-           backend=a.backend,rival_response=rivals, revision_reads=a.revision_reads)
+           backend=a.backend,rival_response=rivals, revision_reads=a.revision_reads,
+           revision_amplitude_sd=a.revision_amplitude_sd,
+           revision_amplitude_nonnegative=a.revision_amplitude_nonnegative)
 
 
 if __name__=="__main__":

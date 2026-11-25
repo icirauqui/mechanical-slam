@@ -105,10 +105,13 @@ protected:
             const auto uv = track.value("uv").toArray();
             const QPointF point(draw.x() + uv[0].toDouble() * size.width() / image_.width(),
                                 draw.y() + uv[1].toDouble() * size.height() / image_.height());
-            painter.setPen(QPen(QColor("#e8fff7"), 1.25));
-            painter.drawEllipse(point, 5., 5.);
-            painter.setPen(QColor("#f7fbff"));
-            painter.drawText(point + QPointF(7., -6.), QString::number(track["id"].toInt()));
+            const bool dense = tracks_.size() > 30;
+            painter.setPen(QPen(QColor("#e8fff7"), dense ? .8 : 1.25));
+            painter.drawEllipse(point, dense ? 2.1 : 5., dense ? 2.1 : 5.);
+            if (!dense) {
+                painter.setPen(QColor("#f7fbff"));
+                painter.drawText(point + QPointF(7., -6.), QString::number(track["id"].toInt()));
+            }
         }
     }
 
@@ -143,6 +146,24 @@ protected:
             p.drawText(QPointF(5, y(level) + 4), QString::number(level, 'f', 1));
         }
         if (rows_.size() < 2 || index_ < 0) {
+            return;
+        }
+        const auto recent = rows_[index_]["state"].toObject()["material"].toObject();
+        if (recent["region_log_modulus"].toArray().size() == 4) {
+            const std::array<QColor,4> palette{QColor("#79e7d0"),QColor("#efbd72"),
+                                             QColor("#87b2ef"),QColor("#e796ab")};
+            for (int region=0; region<4; ++region) {
+                QPolygonF history;
+                for (int i=0;i<=index_;++i) {
+                    const auto material=rows_[i]["state"].toObject()["material"].toObject();
+                    const auto ratios=material["region_log_modulus"].toArray();
+                    if (ratios.size()!=4 || material["updates"].toInt()==0) continue;
+                    const double x=chart.left()+chart.width()*i/(rows_.size()-1);
+                    history << QPointF(x,y(std::clamp(std::exp(ratios[region].toDouble()),.4,2.2)));
+                }
+                p.setPen(QPen(palette[region],1.55));
+                p.drawPolyline(history);
+            }
             return;
         }
         QPolygonF upper, lower, median;
@@ -205,7 +226,7 @@ public:
         auto* cameraPanel = new QWidget;
         auto* c = new QVBoxLayout(cameraPanel);
         c->setContentsMargins(0, 0, 0, 0);
-        c->addWidget(new QLabel("RGB-D camera  /  material marker IDs"));
+        c->addWidget(new QLabel("RGB-D camera  /  material tracks"));
         image_ = new CameraImage;
         image_->setMinimumSize(275, 225);
         c->addWidget(image_, 1);
@@ -226,7 +247,8 @@ public:
         w->addWidget(view_, 1);
         mode_ = new QComboBox;
         mode_->addItems({"Estimated displacement", "Conditional uncertainty", "Future-load forecast",
-                         "Rest topology", "Static landmarks", "Observed chord strain"});
+                         "Rest topology", "Static landmarks", "Observed chord strain",
+                         "Regional modulus", "Regional log-modulus uncertainty"});
         legend_ = new QLabel;
         legend_->setObjectName("muted");
         auto* layers = new QHBoxLayout;
@@ -248,10 +270,10 @@ public:
         s->addWidget(new QLabel("Conditional modulus ratio"));
         plot_ = new PosteriorPlot;
         s->addWidget(plot_);
-        auto* caption = new QLabel("Posterior median and central interval under the declared model.");
-        caption->setObjectName("muted");
-        caption->setWordWrap(true);
-        s->addWidget(caption);
+        plotCaption_ = new QLabel;
+        plotCaption_->setObjectName("muted");
+        plotCaption_->setWordWrap(true);
+        s->addWidget(plotCaption_);
         s->addStretch();
         split->addWidget(sidebar);
         split->setSizes({435, 655, 245});
@@ -435,6 +457,12 @@ public:
             slider_->blockSignals(true);
             slider_->setValue(i);
             slider_->blockSignals(false);
+            if (session_["surface_region"].toArray().size()==VertexCount) {
+                mode_->blockSignals(true);
+                const int query=session_["forecast"].toObject()["frame"].toInt(999999);
+                mode_->setCurrentIndex(i>=query ? 2 : i>100 ? 7 : i>66 ? 6 : 0);
+                mode_->blockSignals(false);
+            }
             showFrame(i);
             QApplication::processEvents();
             const double elapsed = watch.nsecsElapsed() / 1.e6;
@@ -541,6 +569,11 @@ private:
         const bool available = selection != 2 || i >= forecast["frame"].toInt(999999);
         auto displacement = state["estimated_displacement"].toArray();
         auto uncertainty = state["std_m"].toArray();
+        const auto regional=state["material"].toObject();
+        const auto contrast=regional["region_log_modulus"].toArray();
+        const auto spread=regional["region_log_sd"].toArray();
+        const bool hasMaterial=contrast.size()==4 && spread.size()==4 &&
+                               regional["updates"].toInt()>0;
         if (selection == 2) {
             displacement = available ? forecast["displacement"].toArray() : QJsonArray{};
         }
@@ -549,6 +582,9 @@ private:
             legend_->setText(displacement.isEmpty() ? "Estimate unavailable" : "Magnitude   0–8 mm");
         } else if (selection == 1) {
             legend_->setText(uncertainty.isEmpty() ? "Dispersion unavailable" : "Model SD   0–1 mm");
+        } else if (selection == 6 || selection == 7) {
+            legend_->setText(!hasMaterial ? "No admitted mechanical update" : selection==6 ?
+                             "Conditional soft / stiff contrast" : "Conditional log-modulus SD · 0–0.75");
         } else {
             legend_->setText(selection == 3 ? "Surveyed rest surface" :
                              selection == 4 ? "RGB-D keyframe landmarks" :
@@ -556,6 +592,10 @@ private:
         }
         setVisibility(selection, rest.size() == VertexCount, !displacement.isEmpty(),
                       !uncertainty.isEmpty());
+        if (selection==6 || selection==7) {
+            surfaceActor_->SetVisibility(rest.size()==VertexCount && hasMaterial);
+            markerActor_->VisibilityOff();
+        }
         if (!surfaceActor_->GetVisibility()) return;
         vtkNew<vtkPoints> points;
         vtkNew<vtkUnsignedCharArray> colors;
@@ -564,7 +604,17 @@ private:
             const auto p = vector(rest[j]);
             const auto d = j < displacement.size() && selection != 3 ? vector(displacement[j]) : Vec{};
             const auto magnitude = isUncertainty ? uncertainty[j].toDouble() : norm(d);
-            const auto color = colorScale(magnitude, isUncertainty ? .001 : .008, isUncertainty);
+            auto color = colorScale(magnitude, isUncertainty ? .001 : .008, isUncertainty);
+            if (selection==6 || selection==7) {
+                const auto regions=session_["surface_region"].toArray();
+                const int id=j<regions.size() ? regions[j].toInt(-1) : -1;
+                color=QColor("#465e70");
+                if (id>=0 && id<contrast.size()) {
+                    const double log=contrast[id].toDouble();
+                    color=selection==7 ? colorScale(spread[id].toDouble(),.75,true)
+                         : log<0. ? colorScale(-log,.85,false) : colorScale(log,.85,true);
+                }
+            }
             const unsigned char rgb[]{static_cast<unsigned char>(color.red()),
                                       static_cast<unsigned char>(color.green()),
                                       static_cast<unsigned char>(color.blue())};
@@ -697,17 +747,27 @@ private:
         plot_->setFrames(rows_, index);
         const auto force = load["newtons"].isDouble()
             ? QString("%1 N").arg(load["newtons"].toDouble(), 0, 'f', 2) : QString("Unavailable");
-        const auto status = row["valid"].toInt() ? "Tracking" : "Tracking unavailable";
+        const auto status = row["localization"].toString()=="mechanical" ?
+            "Pose from predicted shape" : row["valid"].toInt() ? "Tracking" : "Tracking unavailable";
         const auto interval = material["ratio_interval"].toArray();
         const bool conditional = interval.size() == 2 && material["updates"].toInt() > 0;
-        const auto ratio = conditional
+        auto ratio = conditional
             ? QString("%1  [%2, %3]%4").arg(material["modulus_ratio"].toDouble(), 0, 'f', 2)
                 .arg(interval[0].toDouble(), 0, 'f', 2).arg(interval[1].toDouble(), 0, 'f', 2)
                 .arg(material["informative"].toBool() ? "" : "  ·  unresolved")
             : QString("Unavailable");
+        const auto regions=material["region_log_modulus"].toArray();
+        plotCaption_->setText(regions.size()==4
+            ? "Four regional estimates (exp of mean log modulus). Select regional uncertainty for model SD."
+            : "Posterior median and central interval under the declared model.");
+        if (regions.size()==4 && material["updates"].toInt()>0) {
+            QStringList values;
+            for (const auto& region:regions) values << QString::number(std::exp(region.toDouble()),'f',2);
+            ratio=values.join(" / ")+" (conditional)";
+        }
         auto event = state["status"].toString("visual control");
         event.replace('_', ' ');
-        details_->setText(QString("<b>%1</b><br>%2 inliers / %3 matches<br>%4 map landmarks · %5 tags"
+        details_->setText(QString("<b>%1</b><br>%2 inliers / %3 matches<br>%4 map landmarks · %5 material tracks"
                                   "<br><br><b>%6</b><br>%7<br>%8 mechanical updates<br>"
                                   "<br>Modulus ratio<br>%9<br><br>Software service<br>%10 ms")
                           .arg(status).arg(row["inliers"].toInt()).arg(row["matches"].toInt())
@@ -722,7 +782,7 @@ private:
     CameraImage* image_;
     PosteriorPlot* plot_;
     QComboBox* mode_;
-    QLabel *source_, *legend_, *details_, *clock_;
+    QLabel *source_, *legend_, *details_, *clock_, *plotCaption_;
     QPushButton* play_;
     QSlider* slider_;
     QTimer timer_, followTimer_;

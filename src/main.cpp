@@ -1,4 +1,5 @@
 #include "mslam/frontend.hpp"
+#include "mslam/natural.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 
@@ -15,7 +16,8 @@ void writeVec(cv::FileStorage& stream, const cv::Vec3d& value) {
     stream << "[" << value[0] << value[1] << value[2] << "]";
 }
 
-void emit(const mslam::Frame& frame, int index, double decodeMs) {
+void emit(const mslam::Frame& frame, int index, double decodeMs,
+          const std::vector<mslam::NaturalTrack>& natural, double naturalMs, bool enabled) {
     cv::FileStorage line("", cv::FileStorage::WRITE | cv::FileStorage::MEMORY |
                              cv::FileStorage::FORMAT_JSON);
     line << "frame" << index << "valid" << frame.valid << "inliers" << frame.inliers
@@ -44,6 +46,19 @@ void emit(const mslam::Frame& frame, int index, double decodeMs) {
         writeVec(line, point);
     }
     line << "]";
+    if (enabled) {
+        line << "natural_ms" << naturalMs << "natural" << "[";
+        for (const auto& track : natural) {
+            line << "{" << "id" << track.id << "uv" << "[" << track.pixel.x << track.pixel.y << "]"
+                 << "rest_uv" << "[" << track.referencePixel.x << track.referencePixel.y << "]"
+                 << "camera";
+            writeVec(line,track.camera);
+            line << "rest_camera";
+            writeVec(line,track.referenceCamera);
+            line << "sd_px" << track.uncertaintyPx << "}";
+        }
+        line << "]";
+    }
     auto json = line.releaseAndGetString();
     for (auto& c : json) {
         if (c == '\n') {
@@ -55,8 +70,16 @@ void emit(const mslam::Frame& frame, int index, double decodeMs) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 && (argc != 3 || std::string(argv[2]) != "--gated")) {
-        std::cerr << "Usage: mslam-track SEQUENCE_DIRECTORY [--gated]\n";
+    bool gated = false, naturalEnabled = false, anchored = true;
+    for (int i=2;i<argc;++i) {
+        const std::string arg(argv[i]);
+        if (arg=="--gated") gated = true;
+        else if (arg=="--natural") naturalEnabled = true;
+        else if (arg=="--natural-flow") { naturalEnabled = true; anchored = false; }
+        else { std::cerr << "Unrecognized option " << arg << '\n'; return 2; }
+    }
+    if (argc < 2) {
+        std::cerr << "Usage: mslam-track SEQUENCE_DIRECTORY [--gated] [--natural|--natural-flow]\n";
         return 2;
     }
     try {
@@ -84,11 +107,12 @@ int main(int argc, char** argv) {
             calibration.markerMaxDepth = config["marker_max_m"];
         }
         mslam::Frontend frontend(calibration);
+        mslam::NaturalTracker natural(calibration,anchored);
         std::ifstream manifest(sequence / "images.txt");
         std::string rgbPath, depthPath;
         int index = 0;
         while (manifest >> rgbPath >> depthPath) {
-            if (argc == 3) {
+            if (gated) {
                 std::string trigger;
                 if (!std::getline(std::cin, trigger)) {
                     break;
@@ -99,7 +123,10 @@ int main(int argc, char** argv) {
             const auto depth = cv::imread((sequence / depthPath).string(), cv::IMREAD_UNCHANGED);
             const double decode = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto frame = frontend.process(color, depth);
-            emit(frame, index++, decode);
+            const auto tracking = Clock::now();
+            const auto tracks = naturalEnabled ? natural.process(color,depth) : std::vector<mslam::NaturalTrack>{};
+            const double ms = std::chrono::duration<double,std::milli>(Clock::now()-tracking).count();
+            emit(frame,index++,decode,tracks,ms,naturalEnabled);
         }
         if (index == 0) {
             throw std::runtime_error("missing or empty images.txt");

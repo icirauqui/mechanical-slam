@@ -1,6 +1,6 @@
 # Mechanical SLAM
 
-Mechanical SLAM is a calibrated RGB-D research application for moving-camera mapping of a tagged deformable tube. It maintains a rigid localization map and a separate material-coordinate surface state. Calibrated force events update a prepared mechanical model asynchronously. A holdout load request yields a conditional field on the surveyed surface, including its occluded sector.
+Mechanical SLAM is a calibrated RGB-D research application for moving-camera mapping of a deformable tube. It maintains a rigid localization map and a material-coordinate surface state. Calibrated force events update a prepared mechanical model asynchronously. During short losses of static support, a predicted surface can constrain the camera pose. A held-out load request yields a conditional field on the surveyed surface, including its occluded sector. Both natural texture and the original tagged acquisition are supported.
 
 ## Build and test
 
@@ -19,7 +19,24 @@ OPENBLAS_NUM_THREADS=1 .venv/bin/python -m pytest -q
 
 Use `-DMSLAM_GUI=OFF` for headless work. A real display session is needed for the native viewer. The Dockerfile supplies the headless dependencies and tests. Run `docker build -t mechanical-slam:local .` here and mount the research workspace at `/workspace` when preparing catalogues. The image frontend is `/opt/mechanical-slam/build/mslam-track`.
 
-## Run a retained sequence
+## Run a natural-texture sequence
+
+From the parent research workspace with the second campaign assets restored:
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+root=experiments/artifacts/paper5_c2_remote
+sensor=$root/visual-data/v01/natural
+model=$root/visual-mechanics/v01/sensor/response.npz
+work=$(mktemp -d /tmp/mechanical-slam.XXXXXX)
+mechanical-slam/.venv/bin/python -m mslam.coupled.online \
+  mechanical-slam/build/mslam-track "$sensor" "$model" "$work/run" --arm coupled_motion
+mechanical-slam/build/mslam-viewer "$work/run" "$sensor"
+```
+
+The optional `--gated` argument measures serial image-to-headless-estimate service. The viewer shows conditional regional modulus and uncertainty as well as the camera path, material support and archived query. The original tagged mode remains available for controlled comparisons.
+
+## Run a tagged sequence
 
 From the parent research workspace:
 
@@ -43,10 +60,12 @@ Prepare the catalogue for a new surveyed tube with `mslam prepare WORKSPACE REST
 | --- | --- |
 | `src/frontend.cpp` | RGB-D backprojection, rigid ORB landmarks, PnP, recoverable tracking loss and optical material tags |
 | `src/main.cpp` | Recorded acquisition and bounded native frame transport |
+| `src/natural.cpp` | Bidirectional optical flow and affine reference patch tracking |
 | `python/mslam/paper3.py` | Frozen Paper 3 adapter, FEM and graph preparation, compact response basis |
 | `python/mslam/physics.py` | Metric rest registration, geometric extension, replaceable mechanical backend and conditional moments |
 | `python/mslam/stream.py` | Ordered session, support masks, synchronized events, asynchronous commit and export |
+| `python/mslam/coupled/` | Natural acquisition replay, mechanical pose feedback, regional inference, intervention scores and physical force adapter |
 | `app/main.cpp` | Native Qt/VTK camera, trajectory, deformation, uncertainty and playback |
 | Workspace `experiments/paper5_rgbd_20261125/` | Simulator, fair replay, blind evaluator, external control, timing and figures |
 
-The rig needs static visual support, a surveyed reference, optical tag identity, metric depth and known loading and support. Mechanical predictions on unsampled nodes are conditional. Calibrated camera drivers, general unmarked tracking, changing mechanical topology and joint mechanical pose optimization need additional development and validation. The interchangeable backend interface allows later estimators to receive the same measured events.
+The rig needs initial static visual support, an approximate surveyed reference, metric depth and characterized loading and supports. Mechanical predictions on unsampled nodes are conditional. This release tests local pose recovery and surveyed geometry refinement. It retains prepared topology and does not implement hardware-specific camera drivers. The interchangeable backend interface allows later estimators to receive the same measured events.

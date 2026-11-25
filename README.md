@@ -115,3 +115,22 @@ mslam.active.epistemic contains the sequential Gaussian mixture and bounded
 view/load/gauge planners used in the research harness. The native viewer
 shows the number of preserved mechanical coordinates, raw complement
 magnitude and acquisition reason when the replay supplies them.
+
+### Model revision during replay
+
+The paired RGB-D loader can report interval bounds on the log likelihood ratio
+of declared rival mean fields under the same fixed visual whitening. Supply
+`--rivals RIVALS.npz --revision-reads 2` to `python -m mslam.active.pairs`.
+The rival file contains `fields_m` ordered by load, vertex, component and rival.
+The integer is the maximum number of raw archive reads per rival and
+diagnostic. With zero, only compact evidence is stored. With a positive budget
+the replay writes a separate raw-whitened archive, and `events.jsonl` records
+intervals, certified signs or unresolved decisions, and read counts. The Qt/VTK
+viewer displays these values when supplied in a replay frame's adequacy record.
+
+The linearized joint estimator in `mslam.coupled.linear` couples mechanics,
+reference and camera perturbations with explicitly independent observation
+factors. `mslam.active.loss_design` compares a two-observation finite belief
+policy against exhaustive fixed design. Their qualification is
+a controlled beam experiment. The existing native camera pipeline and
+replaceable nonlinear mechanics retain their existing interfaces.

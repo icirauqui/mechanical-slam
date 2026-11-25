@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSlider>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QSurfaceFormat>
 #include <QTextStream>
@@ -314,7 +315,7 @@ public:
         split->addWidget(worldPanel);
 
         auto* sidebar = new QWidget;
-        sidebar->setMinimumWidth(238);
+        sidebar->setMinimumWidth(312);
         auto* s = new QVBoxLayout(sidebar);
         s->setContentsMargins(8, 0, 0, 0);
         s->addWidget(new QLabel("Tracking & mechanical state"));
@@ -337,8 +338,13 @@ public:
         acquisitionLabel_->hide();
         acquisition_->hide();
         s->addStretch();
-        split->addWidget(sidebar);
-        split->setSizes({435, 655, 245});
+        auto* sidebarScroll = new QScrollArea;
+        sidebarScroll->setFrameShape(QFrame::NoFrame);
+        sidebarScroll->setWidgetResizable(true);
+        sidebarScroll->setMinimumWidth(320);
+        sidebarScroll->setWidget(sidebar);
+        split->addWidget(sidebarScroll);
+        split->setSizes({408, 605, 338});
         layout->addWidget(split, 1);
 
         auto* controls = new QHBoxLayout;
@@ -872,6 +878,21 @@ private:
         if (diagnostic.contains("raw_rms_sigma")) {
             evidence+=QString("<br>Raw complement RMS %1 σ")
                 .arg(diagnostic["raw_rms_sigma"].toDouble(),0,'f',2);
+        }
+        const auto revision=diagnostic["revision"].toObject();
+        const auto alternatives=revision["alternatives"].toArray();
+        if (!alternatives.isEmpty()) {
+            evidence+="<br><b>Revision · log likelihood ratio</b>";
+            for (qsizetype j=0; j<alternatives.size(); ++j) {
+                const auto comparison=alternatives[j].toObject();
+                const int decision=comparison["decision"].toInt();
+                evidence+=QString("<br>R%1 [%2, %3] · %4 · %5 reads")
+                    .arg(j+1)
+                    .arg(comparison["lower"].toDouble(),0,'f',1)
+                    .arg(comparison["upper"].toDouble(),0,'f',1)
+                    .arg(decision==0 ? "unresolved" : decision>0 ? "favours rival" : "favours nominal")
+                    .arg(comparison["rereads"].toInt());
+            }
         }
         const auto advice=diagnostic["advice"].toString();
         if (!advice.isEmpty()) {

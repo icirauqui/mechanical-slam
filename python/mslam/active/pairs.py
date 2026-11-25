@@ -9,6 +9,7 @@ import numpy as np
 
 from mslam.coupled.inverse import Response
 from mslam.adequacy import CompressedInverse, ObservationGeometry, lack_of_fit
+from mslam.revision import RevisionReplay
 from .belief import JointInverse
 from .events import Updates
 from .observations import Atlas, build_packet, detect, poses
@@ -44,7 +45,7 @@ def _read_pair(root, event, depth_unit):
     return Pair(*images,float(event["force_scale"]))
 
 
-def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_response=None):
+def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_response=None, revision_reads=None):
     intrinsic=np.array([[camera["fx"],0.,camera["cx"]],[0.,camera["fy"],camera["cy"]],[0.,0.,1.]])
     atlas=Atlas(model.rest)
     if backend not in ("dense","compressed"):
@@ -56,7 +57,12 @@ def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_
             raise ValueError("rivals must be finite load-by-vertex-by-component field columns")
     compact=backend=="compressed"
     inverse=(CompressedInverse if compact else JointInverse)(model,force_sd=.035)
+    if revision_reads is not None and (rival_response is None or revision_reads < 0):
+        raise ValueError("revision needs declared rivals and a nonnegative reread budget")
     out.mkdir()
+    revision = None if revision_reads is None else RevisionReplay(
+        rival_response.shape[-1], reads=revision_reads,
+        archive=out/"revision-archive" if revision_reads else None)
     previous=-1
     with Updates(inverse.fit) as worker, (out/"events.jsonl").open("x") as log:
         for row in rows:
@@ -90,6 +96,11 @@ def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_
                                         retained=geometry.nominal.shape[1],
                                         gaussian_tail=lack_of_fit(adequacy["residual_sq"],adequacy["residual_df"]),
                                         empirically_calibrated=False)
+                        if revision is not None:
+                            central = len(model.factors) // 2
+                            revision.admit(identifier, geometry, geometry.base[:,central],
+                                           geometry.metric(rivals.reshape(geometry.raw.size,-1)))
+                            adequacy["revision"] = revision.diagnostic()
                         if compact:
                             update=geometry.reduction()
                     worker.admit(identifier,update)
@@ -122,6 +133,8 @@ def main():
         parser.add_argument(k,type=Path)
     parser.add_argument("--backend",choices=("dense","compressed"),default="dense")
     parser.add_argument("--rivals",type=Path,help="NPZ with surveyed rival field columns named fields_m")
+    parser.add_argument("--revision-reads", type=int,
+                        help="enable bounded comparison of declared rivals, with this reread budget")
     a=parser.parse_args()
     spec=json.loads(a.manifest.read_text())
     rivals=None
@@ -129,7 +142,7 @@ def main():
         with np.load(a.rivals,allow_pickle=False) as data:
             rivals=data["fields_m"]
     replay(a.manifest,spec["camera"],Response.read(a.response),spec["events"],spec["query"],a.output,
-           backend=a.backend,rival_response=rivals)
+           backend=a.backend,rival_response=rivals, revision_reads=a.revision_reads)
 
 
 if __name__=="__main__":

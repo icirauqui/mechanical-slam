@@ -863,6 +863,20 @@ private:
         if (sensitivity.contains("rank")) {
             event+=QString(" · local sensitivity rank %1/4").arg(sensitivity["rank"].toInt());
         }
+        const auto diagnostic=state["adequacy"].toObject();
+        QString evidence;
+        if (diagnostic.contains("ambient")) {
+            evidence+=QString("<br>Mechanical coordinates %1 / %2")
+                .arg(diagnostic["retained"].toInt()).arg(diagnostic["ambient"].toInt());
+        }
+        if (diagnostic.contains("raw_rms_sigma")) {
+            evidence+=QString("<br>Raw complement RMS %1 σ")
+                .arg(diagnostic["raw_rms_sigma"].toDouble(),0,'f',2);
+        }
+        const auto advice=diagnostic["advice"].toString();
+        if (!advice.isEmpty()) {
+            evidence+="<br>"+advice.toHtmlEscaped();
+        }
         details_->setText(QString("<b>%1</b><br>%2"
                                   "<br><br><b>%3</b><br>%4<br>%5 mechanical updates<br>"
                                   "<br>Modulus ratio<br>%6<br><br>Software service<br>%7 ms")
@@ -870,7 +884,7 @@ private:
                           .arg(load["phase"].toString().toHtmlEscaped(), force)
                           .arg(material["updates"].toInt()).arg(ratio)
                           .arg(row["service_ms"].toDouble(), 0, 'f', 1)
-                          + "<br>" + event.toHtmlEscaped());
+                          + "<br>" + event.toHtmlEscaped()+evidence);
     }
 
     QVTKOpenGLNativeWidget* view_;

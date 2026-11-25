@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from mslam.coupled.inverse import Response
+from mslam.adequacy import CompressedInverse, ObservationGeometry, lack_of_fit
 from .belief import JointInverse
 from .events import Updates
 from .observations import Atlas, build_packet, detect, poses
@@ -43,10 +44,18 @@ def _read_pair(root, event, depth_unit):
     return Pair(*images,float(event["force_scale"]))
 
 
-def replay(manifest, camera, model, rows, query, out):
+def replay(manifest, camera, model, rows, query, out, *, backend="dense", rival_response=None):
     intrinsic=np.array([[camera["fx"],0.,camera["cx"]],[0.,camera["fy"],camera["cy"]],[0.,0.,1.]])
     atlas=Atlas(model.rest)
-    inverse=JointInverse(model,force_sd=.035)
+    if backend not in ("dense","compressed"):
+        raise ValueError("unknown paired mechanical backend")
+    if rival_response is not None:
+        count=len(model.amplitude)
+        if (rival_response.ndim!=4 or rival_response.shape[:3]!=(count,len(model.rest),3)
+                or not rival_response.shape[-1] or not np.isfinite(rival_response).all()):
+            raise ValueError("rivals must be finite load-by-vertex-by-component field columns")
+    compact=backend=="compressed"
+    inverse=(CompressedInverse if compact else JointInverse)(model,force_sd=.035)
     out.mkdir()
     previous=-1
     with Updates(inverse.fit) as worker, (out/"events.jsonl").open("x") as log:
@@ -60,6 +69,7 @@ def replay(manifest, camera, model, rows, query, out):
             if board.shape!=(len(SENSOR_COLORS),3) or not np.isfinite(board).all():
                 raise ValueError("board entries must match the surveyed color order")
             accepted=False
+            adequacy=None
             state=worker.latest
             reason="unqualified force"
             if row["force_scale"] is not None and np.isfinite(row["force_scale"]) and row["force_scale"]>0.:
@@ -70,12 +80,26 @@ def replay(manifest, camera, model, rows, query, out):
                 reason="insufficient registered support"
                 if packet is not None:
                     atlas.accept(packet.interpolation,measure["p0"])
-                    worker.admit(identifier,packet)
+                    update=packet
+                    if compact or rival_response is not None:
+                        rivals=(None if rival_response is None else np.einsum(
+                            "pn,ncj->pcj",packet.interpolation,rival_response[act])*packet.force_scale)
+                        geometry=ObservationGeometry(model,packet,rival=rivals)
+                        adequacy=geometry.diagnostic()
+                        adequacy.update(ambient=int(packet.displacement.size),
+                                        retained=geometry.nominal.shape[1],
+                                        gaussian_tail=lack_of_fit(adequacy["residual_sq"],adequacy["residual_df"]),
+                                        empirically_calibrated=False)
+                        if compact:
+                            update=geometry.reduction()
+                    worker.admit(identifier,update)
                     state=worker.drain()
                     accepted=True
                     reason="accepted"
             event=dict(id=identifier,action=act,state_event=state.observation,accepted=accepted,
                        reason=reason,coeff=state.estimate.mean.tolist())
+            if adequacy is not None:
+                event["adequacy"]=adequacy
             log.write(json.dumps(event,allow_nan=False)+"\n")
         state=worker.drain()
 
@@ -88,16 +112,24 @@ def replay(manifest, camera, model, rows, query, out):
     np.savez_compressed(out/"conditional.npz",field_m=field,canonical_m=atlas.canonical,
                         regional_mean=selected.mean,regional_cov=selected.covariance)
     (out/"forecast.json").write_text(json.dumps(dict(action=action,force_scale=scale,
-                            estimate_event=state.observation,conditional=True,no_loaded_query_images=True))+"\n")
+                            estimate_event=state.observation,conditional=True,no_loaded_query_images=True,
+                            backend=backend))+"\n")
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for k in ("manifest","response","output"):
         parser.add_argument(k,type=Path)
+    parser.add_argument("--backend",choices=("dense","compressed"),default="dense")
+    parser.add_argument("--rivals",type=Path,help="NPZ with surveyed rival field columns named fields_m")
     a=parser.parse_args()
     spec=json.loads(a.manifest.read_text())
-    replay(a.manifest,spec["camera"],Response.read(a.response),spec["events"],spec["query"],a.output)
+    rivals=None
+    if a.rivals is not None:
+        with np.load(a.rivals,allow_pickle=False) as data:
+            rivals=data["fields_m"]
+    replay(a.manifest,spec["camera"],Response.read(a.response),spec["events"],spec["query"],a.output,
+           backend=a.backend,rival_response=rivals)
 
 
 if __name__=="__main__":

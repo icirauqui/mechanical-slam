@@ -98,3 +98,20 @@ classical default stays selectable. When present in the replay schema, the
 native viewer displays an incremental surface and a measured sensitivity
 layer. That layer is local, normalized per event and distinct from the
 regional modulus and uncertainty layers.
+
+## Compact mechanical replay and diagnostics
+
+Run mslam.active.pairs with --backend compressed to keep exact mechanical
+coordinates and a raw complement energy for each registered event. Events
+also expose the ambient dimension and the optional signed survey-rival
+readout. Supply --rivals FILE.npz with fields_m shaped as load, vertex,
+component, alternative. The diagnostic Gaussian tail is conditional and
+explicitly marked as uncalibrated by the replay command. Use independently
+calibrated thresholds for operational model assessment. Retain original
+observations whenever revising correspondence, geometry, or model families.
+
+The classical dense backend is available for paired comparisons.
+mslam.active.epistemic contains the sequential Gaussian mixture and bounded
+view/load/gauge planners used in the research harness. The native viewer
+shows the number of preserved mechanical coordinates, raw complement
+magnitude and acquisition reason when the replay supplies them.

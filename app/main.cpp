@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -252,6 +253,45 @@ private:
     QJsonObject decision_;
 };
 
+bool coordinates(const QJsonArray& entries, qsizetype count) {
+    if (entries.size() != count) return false;
+    for (const auto& item : entries) {
+        const auto point = item.toArray();
+        if (point.size() != 3) return false;
+        for (const auto& component : point) {
+            if (!component.isDouble() || !std::isfinite(component.toDouble())) return false;
+        }
+    }
+    return true;
+}
+
+bool readerGeometry(const QJsonObject& session, const QList<QJsonObject>& rows) {
+    if (!coordinates(session["rest_m"].toArray(), VertexCount)) return false;
+    const auto faces = session["faces"].toArray();
+    if (faces.isEmpty()) return false;
+    for (const auto& value : faces) {
+        const auto face = value.toArray();
+        if (face.size() != 3) return false;
+        for (const auto& id : face) {
+            if (id.toInt(-1) < 0 || id.toInt() >= VertexCount) return false;
+        }
+    }
+    for (const auto& row : rows) {
+        const auto state = row["state"].toObject();
+        if (!coordinates(QJsonArray{row["center"]}, 1) ||
+            !coordinates(state["canonical_m"].toArray(), VertexCount) ||
+            !coordinates(state["estimated_displacement"].toArray(), VertexCount) ||
+            state["supported"].toArray().size() != VertexCount) return false;
+        for (const auto& entry : row["markers"].toArray()) {
+            const auto marker = entry.toObject();
+            const auto uv = marker["uv"].toArray();
+            if (uv.size()!=2 || !uv[0].isDouble() || !uv[1].isDouble() ||
+                !coordinates(QJsonArray{marker["xyz"]}, 1)) return false;
+        }
+    }
+    return true;
+}
+
 class Viewer : public QMainWindow {
 public:
     Viewer() {
@@ -268,10 +308,12 @@ public:
         auto* open = new QPushButton("Open replay…");
         auto* follow = new QPushButton("Follow run…");
         auto* save = new QPushButton("Screenshot…");
+        resetView_ = new QPushButton("Reset camera");
         heading->addWidget(title);
         heading->addStretch();
         heading->addWidget(open);
         heading->addWidget(follow);
+        heading->addWidget(resetView_);
         heading->addWidget(save);
         layout->addLayout(heading);
         source_ = new QLabel("Open an RGB-D replay");
@@ -312,6 +354,25 @@ public:
         layers->addWidget(mode_);
         layers->addWidget(legend_, 1);
         w->addLayout(layers);
+        readerTools_ = new QWidget;
+        auto* readerLayers = new QVBoxLayout(readerTools_);
+        readerLayers->setContentsMargins(0, 0, 0, 0);
+        const std::array<QString, 4> names{"Points", "Rig reference", "Estimate", "No direct support"};
+        const std::array<QString, 4> colors{"#f4dc68", "#b5c5d6", "#66d7c1", "#8395ac"};
+        auto* toggles = new QHBoxLayout;
+        readerLayers->addLayout(toggles);
+        for (std::size_t j=0; j<names.size(); ++j) {
+            auto* box = new QCheckBox(names[j]);
+            box->setChecked(true);
+            box->setStyleSheet("color:" + colors[j]);
+            toggles->addWidget(box);
+            readerBoxes_[j] = box;
+            connect(box, &QCheckBox::toggled, this, [this] { showFrame(slider_->value()); });
+        }
+        toggles->addStretch(1);
+        readerLayers->addWidget(new QLabel("Rig coordinates in metres · displacement scale ×1"));
+        w->addWidget(readerTools_);
+        readerTools_->hide();
         split->addWidget(worldPanel);
 
         auto* sidebar = new QWidget;
@@ -324,7 +385,8 @@ public:
         details_->setWordWrap(true);
         details_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         s->addWidget(details_);
-        s->addWidget(new QLabel("Conditional modulus ratio"));
+        posteriorLabel_ = new QLabel("Conditional modulus ratio");
+        s->addWidget(posteriorLabel_);
         plot_ = new PosteriorPlot;
         s->addWidget(plot_);
         plotCaption_ = new QLabel;
@@ -351,14 +413,14 @@ public:
         play_ = new QPushButton("Play");
         auto* reset = new QPushButton("Restart");
         auto* prev = new QPushButton("◀ Frame");
-        auto* next = new QPushButton("Frame ▶");
+        next_ = new QPushButton("Frame ▶");
         slider_ = new QSlider(Qt::Horizontal);
         slider_->setRange(0, 0);
         clock_ = new QLabel("—");
         controls->addWidget(play_);
         controls->addWidget(reset);
         controls->addWidget(prev);
-        controls->addWidget(next);
+        controls->addWidget(next_);
         controls->addWidget(slider_, 1);
         controls->addWidget(clock_);
         layout->addLayout(controls);
@@ -379,6 +441,19 @@ public:
         addActor(markers_, markerMapper_, markerActor_, {.96, .88, .40});
         addActor(path_, pathMapper_, pathActor_, {.36, .75, .94});
         addActor(staticMap_, staticMapper_, staticActor_, {.52, .68, .83});
+        addActor(readerRest_, readerRestMapper_, readerRestActor_, {.71,.78,.84});
+        readerRestActor_->GetProperty()->SetRepresentationToWireframe();
+        readerRestActor_->GetProperty()->SetOpacity(.52);
+        addActor(readerUnobserved_, readerUnobservedMapper_, readerUnobservedActor_, {.51,.58,.67});
+        readerUnobservedActor_->GetProperty()->SetOpacity(.32);
+        readerRestActor_->VisibilityOff();
+        readerUnobservedActor_->VisibilityOff();
+        connect(resetView_, &QPushButton::clicked, this, [this] {
+            aimCamera();
+            if (session_["rest_m"].toArray().isEmpty()) renderer_->ResetCamera();
+            renderer_->ResetCameraClippingRange();
+            renderWindow_->Render();
+        });
         addActor(chords_, chordMapper_, chordActor_, {.85, .81, .45});
         chordMapper_->SetScalarModeToUseCellData();
         chordMapper_->SetColorModeToDirectScalars();
@@ -416,7 +491,7 @@ public:
             const auto path = QFileDialog::getSaveFileName(this, "Save screenshot",
                                                           "mechanical-slam.png", "PNG (*.png)");
             if (!path.isEmpty()) {
-                grab().save(path);
+                if (!exportView(path)) QMessageBox::warning(this, "Export failed", "Could not write the selected PNG.");
             }
         });
         connect(slider_, &QSlider::valueChanged, this, [this](int index) { showFrame(index); });
@@ -429,7 +504,7 @@ public:
             setPlaying(false);
             slider_->setValue(slider_->value() - 1);
         });
-        connect(next, &QPushButton::clicked, this, [this] {
+        connect(next_, &QPushButton::clicked, this, [this] {
             setPlaying(false);
             slider_->setValue(slider_->value() + 1);
         });
@@ -448,6 +523,8 @@ public:
         });
     }
 
+    bool exportView(const QString& path) { return grab().save(path, "PNG"); }
+
     bool load(const QString& run, const QString& sequence) {
         const auto session = jsonObject(textFile(QDir(run).filePath("session.json")));
         const auto lines = textFile(QDir(run).filePath("frames.jsonl")).split('\n', Qt::SkipEmptyParts);
@@ -465,13 +542,23 @@ public:
             }
             rows.push_back(row);
             paths.push_back(QDir(sequence).filePath(images[i].section(' ', 0, 0)));
+            if (QImage(paths.back()).isNull()) {
+                qWarning().noquote() << "Missing or invalid replay image:" << paths.back();
+                return false;
+            }
+        }
+        const bool reader = session["reader_case"].isString();
+        if (reader && !readerGeometry(session, rows)) {
+            qWarning("Invalid reader replay geometry.");
+            return false;
         }
         stopFollowing();
         setPlaying(false);
+        setReaderMode(reader);
         paths_ = paths;
         rows_ = rows;
         session_ = session;
-        mapLabel_->setText(session_["active"].toBool() ?
+        mapLabel_->setText(reader ? "Metric map  /  calibrated virtual rig" : session_["active"].toBool() ?
             "Metric map  /  surveyed fixture and acquired camera stops" :
             "Metric map  /  first-camera frame");
         const auto instrument = jsonObject(textFile(QDir(sequence).filePath("instrument.json")));
@@ -495,6 +582,7 @@ public:
         if (images.isEmpty()) return false;
         stopFollowing();
         setPlaying(false);
+        setReaderMode(false);
         session_ = {};
         rows_.clear();
         paths_.clear();
@@ -543,18 +631,135 @@ public:
             const double elapsed = watch.nsecsElapsed() / 1.e6;
             output << i << "," << elapsed << "\n";
             const auto path = QDir(directory).filePath(QString("%1.png").arg(i, 4, 10, QChar('0')));
-            if (!grab().save(path)) {
+            if (!exportView(path)) {
                 throw std::runtime_error("cannot save native capture frame");
             }
         }
     }
 
+    void inspectReader(const QString& directory) {
+        if (!reader_ || !QDir().mkdir(directory)) {
+            throw std::runtime_error("inspection needs a reader replay and a new output directory");
+        }
+        const auto save = [this, &directory](const QString& name) {
+            QApplication::processEvents();
+            if (!exportView(QDir(directory).filePath(name + ".png"))) {
+                throw std::runtime_error("could not export reader view");
+            }
+        };
+        save("01-initial");
+        next_->click();
+        if (slider_->value()!=1) throw std::runtime_error("reader frame navigation failed");
+        save("02-next-frame");
+        slider_->setValue(slider_->maximum());
+        const std::array<vtkActor*,4> actors{markerActor_,readerRestActor_,surfaceActor_,readerUnobservedActor_};
+        for (std::size_t index=0; index<actors.size(); ++index) {
+            auto* box = readerBoxes_[index];
+            box->click();
+            if (actors[index]->GetVisibility()) throw std::runtime_error("reader layer did not hide");
+            box->click();
+            if (!actors[index]->GetVisibility()) throw std::runtime_error("reader layer did not restore");
+        }
+        readerBoxes_[0]->click();
+        readerBoxes_[1]->click();
+        save("03-model-only");
+        readerBoxes_[0]->click();
+        readerBoxes_[1]->click();
+        renderer_->GetActiveCamera()->Azimuth(40.);
+        resetView_->click();
+        save("04-decision");
+    }
+
 private:
+    void setReaderMode(bool enabled) {
+        reader_ = enabled;
+        pathActor_->SetVisibility(!enabled);
+        markerActor_->GetProperty()->SetPointSize(enabled ? 5. : 9.);
+        if (enabled) surfaceActor_->GetProperty()->SetColor(.18,.67,.58);
+        else surfaceActor_->GetProperty()->SetColor(.28,.62,.71);
+        readerTools_->setVisible(enabled);
+        mode_->setVisible(!enabled);
+        legend_->setVisible(!enabled);
+        posteriorLabel_->setVisible(!enabled);
+        plot_->setVisible(!enabled);
+        plotCaption_->setVisible(!enabled);
+        readerRestActor_->VisibilityOff();
+        readerUnobservedActor_->VisibilityOff();
+    }
+
+    void setReaderSurface(const QJsonObject& state) {
+        const auto rest = session_["rest_m"].toArray();
+        const auto moves = state["estimated_displacement"].toArray();
+        const auto support = state["supported"].toArray();
+        vtkNew<vtkPoints> reference;
+        vtkNew<vtkPoints> fitted;
+        vtkNew<vtkCellArray> faces;
+        vtkNew<vtkCellArray> observed;
+        vtkNew<vtkCellArray> unobserved;
+        for (int j=0; j<VertexCount; ++j) {
+            const auto p=vector(rest[j]), d=vector(moves[j]);
+            reference->InsertNextPoint(p.data());
+            fitted->InsertNextPoint(p[0]+d[0],p[1]+d[1],p[2]+d[2]);
+        }
+        for (const auto& value : session_["faces"].toArray()) {
+            const auto face=value.toArray();
+            vtkIdType ids[]{face[0].toInt(),face[1].toInt(),face[2].toInt()};
+            faces->InsertNextCell(3, ids);
+            const bool directlySupported = std::all_of(std::begin(ids), std::end(ids),
+                [&](vtkIdType id) { return support[id].toBool(); });
+            (directlySupported ? observed.GetPointer() : unobserved.GetPointer())->InsertNextCell(3, ids);
+        }
+        readerRest_->SetPoints(reference);
+        readerRest_->SetPolys(faces);
+        surface_->SetPoints(fitted);
+        surface_->SetPolys(observed);
+        surface_->GetPointData()->SetScalars(nullptr);
+        surfaceActor_->GetProperty()->SetRepresentationToSurface();
+        readerUnobserved_->SetPoints(fitted);
+        readerUnobserved_->SetPolys(unobserved);
+        markerActor_->SetVisibility(readerBoxes_[0]->isChecked());
+        readerRestActor_->SetVisibility(readerBoxes_[1]->isChecked());
+        surfaceActor_->SetVisibility(readerBoxes_[2]->isChecked());
+        readerUnobservedActor_->SetVisibility(readerBoxes_[3]->isChecked());
+        staticActor_->VisibilityOff();
+        chordActor_->VisibilityOff();
+    }
+
+    void readerStatus(const QJsonObject& row) {
+        const auto state = row["state"].toObject();
+        const auto data = state["diagnostic"].toObject();
+        const auto status = data["state"].toString();
+        QString decision = "History pair · new check pending";
+        if (!row["valid"].toInt()) decision="Tracking unavailable · no admitted pair";
+        else if (status=="predictive_failure") decision="Deferred · predictive check failed";
+        else if (status=="insufficient_evidence") decision="Deferred · insufficient relative evidence";
+        else if (status=="declared") decision=data["decision"].toInt()==0 ?
+            "Declared · homogeneous model" : "Declared · late hypothesis";
+        QString explanation;
+        if (data["score"].isDouble()) {
+            explanation=QString("<br>Diagnostic %1 / cutoff %2<br>Historical log odds %3<br>Updated log odds %4")
+                .arg(data["score"].toDouble(),0,'f',2).arg(data["cutoff"].toDouble(),0,'f',2)
+                .arg(data["historical_log_odds"].toDouble(),0,'f',2).arg(data["log_odds"].toDouble(),0,'f',2);
+        }
+        details_->setText(QString("<b>%1</b><br><br>%2 · station %3°<br>%4 admitted correspondences%5")
+            .arg(decision,row["load"].toObject()["phase"].toString().toHtmlEscaped())
+            .arg(state["station"].toInt()).arg(row["markers"].toArray().size()).arg(explanation));
+    }
+
     void aimCamera() {
         const auto rest = session_["rest_m"].toArray();
         if (rest.size() != VertexCount) return;
         auto* camera = renderer_->GetActiveCamera();
         const Vec focus = vector(rest[72]);
+        if (reader_) {
+            camera->SetFocalPoint(focus[0],focus[1],focus[2]);
+            camera->SetPosition(focus[0]-.12,focus[1]+.37,focus[2]-.68);
+            camera->SetViewUp(0,-1,0);
+            camera->ParallelProjectionOn();
+            camera->SetParallelScale(.27);
+            return;
+        }
+        camera->ParallelProjectionOff();
         const bool active=session_["active"].toBool();
         const bool information=session_["information"].toBool();
         camera->SetFocalPoint(focus[0], focus[1], focus[2] - (active ? 0. : .22));
@@ -826,7 +1031,7 @@ private:
         acquisitionLabel_->setVisible(!decision.isEmpty());
         const auto tracks = row["markers"].toArray();
         image_->setFrame(QImage(paths_[index]), tracks);
-        setSurface(state, index);
+        if (reader_) setReaderSurface(state); else setSurface(state, index);
         if (chordActor_->GetVisibility()) setChords(state);
         QJsonArray markerPoints;
         for (const auto& marker : tracks) markerPoints.append(marker.toObject()["xyz"]);
@@ -836,6 +1041,11 @@ private:
         renderWindow_->Render();
         clock_->setText(QString("%1 / %2   ·   %3 s")
                         .arg(index + 1).arg(rows_.size()).arg(load["t_s"].toDouble(), 0, 'f', 2));
+        if (reader_) {
+            clock_->setText(QString("Pair %1 / %2").arg(index+1).arg(rows_.size()));
+            readerStatus(row);
+            return;
+        }
         plot_->setFrames(rows_, index);
         const auto force = load["newtons"].isDouble()
             ? QString("%1 N").arg(load["newtons"].toDouble(), 0, 'f', 2) : QString("Unavailable");
@@ -914,7 +1124,14 @@ private:
     QComboBox* mode_;
     QLabel *source_, *legend_, *details_, *clock_, *plotCaption_, *acquisitionLabel_, *mapLabel_;
     AcquisitionPlot* acquisition_;
-    QPushButton* play_;
+    QPushButton *play_, *next_, *resetView_;
+    QWidget* readerTools_;
+    QLabel* posteriorLabel_;
+    std::array<QCheckBox*,4> readerBoxes_;
+    bool reader_ = false;
+    vtkNew<vtkPolyData> readerRest_, readerUnobserved_;
+    vtkNew<vtkPolyDataMapper> readerRestMapper_, readerUnobservedMapper_;
+    vtkNew<vtkActor> readerRestActor_, readerUnobservedActor_;
     QSlider* slider_;
     QTimer timer_, followTimer_;
     QFile followFrames_, followTiming_;
@@ -943,8 +1160,8 @@ int main(int argc, char** argv) {
         }
         return app.exec();
     }
-    if (args.size() != 1 && (args.size() != 3 && (args.size() != 5 || args[3] != "--capture"))) {
-        qCritical("Usage: mslam-viewer [REPLAY_DIRECTORY SEQUENCE_DIRECTORY [--capture NEW_DIRECTORY]]");
+    if (args.size() != 1 && (args.size() != 3 && (args.size() != 5 || (args[3] != "--capture" && args[3] != "--inspect")))) {
+        qCritical("Usage: mslam-viewer [REPLAY_DIRECTORY SEQUENCE_DIRECTORY [--capture|--inspect NEW_DIRECTORY]]");
         qCritical("       mslam-viewer --follow REPLAY_DIRECTORY SEQUENCE_DIRECTORY TIMING_CSV");
         return 2;
     }
@@ -956,7 +1173,8 @@ int main(int argc, char** argv) {
     if (args.size() == 5) {
         QTimer::singleShot(250, &viewer, [&] {
             try {
-                viewer.capture(args[4]);
+                if (args[3]=="--inspect") viewer.inspectReader(args[4]);
+                else viewer.capture(args[4]);
                 app.quit();
             } catch (const std::exception& error) {
                 qCritical("%s", error.what());

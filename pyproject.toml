@@ -1,10 +1,12 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mechanical-slam"
 version = "0.1.0"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 description = "Metric RGB-D mapping and conditional mechanical inference for a calibrated tubular rig"
 requires-python = ">=3.11,<3.14"
 dependencies = ["numpy==2.2.6", "scipy==1.16.1"]

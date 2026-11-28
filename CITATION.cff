@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use Mechanical SLAM, please cite the tagged software release."
+title: Mechanical SLAM
+type: software
+authors:
+  - given-names: "Íñigo"
+    family-names: Cirauqui-Viloria
+    orcid: https://orcid.org/0000-0003-1773-1937
+version: 0.1.0
+license: MIT
+repository-code: https://github.com/icirauqui/mechanical-slam
+url: https://github.com/icirauqui/mechanical-slam/releases/tag/v0.1.0
+keywords:
+  - deformable mapping
+  - RGB-D
+  - mechanical inference

@@ -2,6 +2,82 @@
 
 Mechanical SLAM is a calibrated RGB-D research application for moving-camera mapping of a deformable tube. It maintains a rigid localization map and a material-coordinate surface state. Calibrated force events update a prepared mechanical model asynchronously. During short losses of static support, a predicted surface can constrain the camera pose. A held-out load request yields a conditional field on the surveyed surface, including its occluded sector. Both natural texture and the original tagged acquisition are supported.
 
+## Quick Start
+
+The release includes the source and two downloadable RGB-D replay cases.
+A desktop session with OpenGL is required. Use a C++17 compiler, CMake
+3.22 or later, OpenCV 4 or 5, Qt 6 Widgets and OpenGLWidgets, and VTK 9.2
+or later built with Qt and OpenGL support. The commands below use macOS
+arm64 and Homebrew. On other platforms, use equivalent development
+packages and give CMake their prefixes if discovery needs help.
+
+    brew install cmake opencv qt vtk python@3.12
+    git clone --branch v0.1.0 --single-branch https://github.com/icirauqui/mechanical-slam.git
+    cd mechanical-slam
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMSLAM_GUI=ON \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix qt);$(brew --prefix vtk);$(brew --prefix opencv)"
+    cmake --build build --parallel 4
+    ctest --test-dir build --output-on-failure
+
+Download and verify the synthetic cases from the tagged release.
+
+    mkdir demo
+    (
+      cd demo
+      base=https://github.com/icirauqui/mechanical-slam/releases/download/v0.1.0
+      asset=mechanical-slam-paper5-examples-v1.tar.gz
+      curl -fsSLO "$base/$asset"
+      curl -fsSLO "$base/$asset.sha256"
+      shasum -a 256 -c "$asset.sha256"
+      tar -xzf "$asset"
+      shasum -a 256 -c CONTENTS.sha256
+    )
+
+Open either case. Close the first window before starting the second.
+
+    build/mslam-viewer demo/examples/con-000 demo/examples/con-000
+    build/mslam-viewer demo/examples/con-016 demo/examples/con-016
+
+Advance to the last pair with the frame slider. Case `con-000` declares
+the homogeneous model. Case `con-016` defers after the predictive score
+of 7.52 exceeds the 1.50 cutoff. Toggle **Points**, **Rig reference**,
+**Estimate**, and **No direct support** to inspect the layers.
+The viewer displays the retained estimates and decision for each pair.
+Use the following commands to exercise navigation, layers and camera
+reset and export four screenshots per case.
+
+    build/mslam-viewer demo/examples/con-000 demo/examples/con-000 --inspect inspect-con-000
+    build/mslam-viewer demo/examples/con-016 demo/examples/con-016 --inspect inspect-con-016
+
+See `demo/FORMATS.md` for replay formats and units. Each case includes
+its provenance, and the archive includes a per-file checksum manifest. For the Python tests:
+
+    python3.12 -m venv .venv
+    .venv/bin/python -m pip install '.[active,experiment,test]'
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python -m pytest -q
+
+## Software, data, and citation
+
+The RGB-D evaluation in *Revisiting Mechanical Hypotheses with Deformable
+RGB-D Maps* used Mechanical SLAM commit
+[`7e70517cc67b`](https://github.com/icirauqui/mechanical-slam/commit/7e70517cc67b0b69e8ebcf54eacf03ecb79364e6).
+The native replay viewer used commit
+[`e05b0121fca2`](https://github.com/icirauqui/mechanical-slam/commit/e05b0121fca22c0cc17adaa7089bcaa9c8738429),
+which adds viewer features to the evaluated source. The tagged
+[v0.1.0 release](https://github.com/icirauqui/mechanical-slam/releases/tag/v0.1.0)
+packages that viewer and the tested inference source, with public
+documentation, licensing, and a verified replay download.
+
+- **Software and viewer examples** are hosted on the tagged GitHub release.
+  Cite the software using [CITATION.cff](CITATION.cff).
+- **The Hugging Face v1.0.0 companion** provides the original studies,
+  source snapshots and numerical witness. [DOI](https://doi.org/10.57967/hf/11873)
+- **The article attachments** supply the 288-episode validation records,
+  frozen protocol, replay cases, and figure scripts.
+
+Original software is [MIT](LICENSE). The replay data are CC BY 4.0.
+See the [third-party notices](THIRD_PARTY_NOTICES.md).
+
 ## Build and test
 
 Dependencies are a C++17 compiler, CMake 3.22+, OpenCV 4 or 5, and Python 3.12. The native desktop build also requires Qt 6 and a VTK build with Qt and OpenGL support. OpenCV 4.14 and 5.0 were exercised in the campaign and local replay respectively.
